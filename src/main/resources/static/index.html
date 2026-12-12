@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IntelliReturn — Enterprise RMA Operations</title>
+  <meta name="description" content="Enterprise Return Merchandise Authorization platform with automated evidence triage, policy verification, and warehouse inventory disposition." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <script src="/js/api.js" defer></script>
+  <script src="/js/charts.js" defer></script>
+  <script src="/js/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- Mobile Sidebar Overlay -->
+    <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
+
+    <!-- Fixed Enterprise Navigation Sidebar -->
+    <aside class="sidebar" id="app-sidebar" aria-label="Workspace Navigation">
+      <div class="sidebar-brand">
+        <a href="#top" class="brand-lockup" id="brand-home-link">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect width="24" height="24" rx="6" fill="#111827"/>
+              <path d="M7.5 12.2L10.6 15.2L16.8 8.8" stroke="#FACC15" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="brand-name">IntelliReturn</span>
+        </a>
+        <button type="button" class="icon-btn mobile-only" id="btn-close-sidebar" aria-label="Close navigation menu">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- Contextual Role Navigation -->
+      <nav class="sidebar-nav" id="sidebar-nav" aria-label="Portal Views"></nav>
+
+      <!-- Sidebar Account Footer -->
+      <div class="sidebar-footer">
+        <div class="account-summary" id="user-identity" hidden>
+          <span class="account-name" id="active-user-name"></span>
+          <span class="account-role mono" id="active-user-role"></span>
+        </div>
+        <div class="sidebar-footer-actions">
+          <button type="button" class="sidebar-action-link" id="btn-open-auth">
+            Sign in / Register
+          </button>
+          <button type="button" class="sidebar-action-link" id="btn-logout" hidden>
+            Sign out
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Application Column -->
+    <div class="app-main-col">
+      <!-- Slim Top Utility Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-only" id="btn-open-sidebar" aria-label="Open navigation menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="topbar-right" id="topbar-actions"></div>
+      </header>
+
+      <!-- Full-Width Flipkart/Amazon Storefront Navbar (Guest & Customer) -->
+      <header class="store-navbar" id="store-navbar" hidden></header>
+
+      <!-- Workspace Canvas -->
+      <main class="workspace" id="main-workspace" tabindex="-1">
+        <div class="workspace-inner" id="portal-root">
+          <div class="skeleton-stack" aria-busy="true">
+            <div class="skeleton-line" style="width: 240px; height: 24px;"></div>
+            <div class="skeleton-block"></div>
+            <div class="skeleton-block"></div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Authentication Modal -->
+  <div class="modal-backdrop" id="auth-modal-backdrop" hidden>
+    <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="auth-modal-title">Sign in to IntelliReturn</h2>
+          <p class="modal-subtitle">Enter account credentials or register a new user.</p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-auth-modal" aria-label="Close authentication modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="segmented-control" role="tablist" aria-label="Authentication Mode">
+        <button type="button" role="tab" aria-selected="true" class="seg-btn active" id="tab-auth-login" data-auth-tab="login">Sign in</button>
+        <button type="button" role="tab" aria-selected="false" class="seg-btn" id="tab-auth-register" data-auth-tab="register">Register</button>
+      </div>
+
+      <form id="auth-login-form" class="form-stack" novalidate>
+        <div class="field">
+          <label for="login-email">Email</label>
+          <input type="email" id="login-email" name="email" placeholder="name@company.com" required autocomplete="username" />
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input type="password" id="login-password" name="password" placeholder="Enter password" required autocomplete="current-password" />
+        </div>
+        <div class="callout-subtle" id="auth-sandbox-hint" hidden></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-auth>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-login">Sign in</button>
+        </div>
+        <div class="demo-quick-login" id="auth-quick-login"></div>
+      </form>
+
+      <form id="auth-register-form" class="form-stack" hidden novalidate>
+        <div class="field">
+          <label for="reg-name">Full name</label>
+          <input type="text" id="reg-name" name="fullName" placeholder="Aarav Mehta" required />
+        </div>
+        <div class="field">
+          <label for="reg-email">Email address</label>
+          <input type="email" id="reg-email" name="email" placeholder="name@gmail.com" required />
+          <span class="section-caption">Domain routes role automatically: <code class="mono">@gmail.com</code> (Customer), <code class="mono">@support.intellireturn</code> (Support), <code class="mono">@warehouse.intellireturn</code> (Warehouse)</span>
+        </div>
+        <div class="field">
+          <label for="reg-password">Password</label>
+          <input type="password" id="reg-password" name="password" placeholder="Minimum 6 characters" minlength="6" required />
+        </div>
+        <div class="field">
+          <label>Detected portal role</label>
+          <div class="callout-subtle" id="reg-detected-role" style="margin:0;">
+            Customer Portal (<code class="mono">@gmail.com</code>)
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-auth>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-register">Create account</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Customer Return Request Modal -->
+  <div class="modal-backdrop" id="rma-modal-backdrop" hidden>
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="rma-modal-title">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="rma-modal-title">Request return</h2>
+          <p class="modal-subtitle" id="rma-modal-item-summary"></p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-rma-modal" aria-label="Close return request modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <form id="rma-request-form" class="form-stack" novalidate>
+        <input type="hidden" id="rma-order-id" />
+        <input type="hidden" id="rma-item-id" />
+
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="rma-quantity">Quantity</label>
+            <select id="rma-quantity" name="quantity" required></select>
+          </div>
+          <div class="field">
+            <label for="rma-reason-code">Return reason</label>
+            <select id="rma-reason-code" name="reasonCode" required>
+              <option value="DAMAGED_IN_TRANSIT">Damaged in transit</option>
+              <option value="DEFECTIVE">Defective hardware</option>
+              <option value="WRONG_ITEM">Wrong item received</option>
+              <option value="NOT_AS_DESCRIBED">Not as described</option>
+              <option value="CHANGED_MIND">Changed mind / Open box</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="rma-resolution">Preferred resolution <span class="label-optional">(Save-the-Sale bonus credit waives open-box fees)</span></label>
+          <select id="rma-resolution" name="preferredResolution">
+            <option value="FULL_REFUND">Original Payment Method (Standard Refund)</option>
+            <option value="STORE_CREDIT">Instant Store Credit (+10% Retention Bonus · ₹0 Fee)</option>
+            <option value="REPLACEMENT">Exchange / Replacement Item (₹0 Fee)</option>
+          </select>
+        </div>
+
+        <div class="field" id="rma-exchange-wrap" hidden>
+          <label for="rma-exchange-variant">Select exchange variant</label>
+          <select id="rma-exchange-variant" name="exchangeVariant"></select>
+        </div>
+
+        <div class="field">
+          <label for="rma-customer-notes">Details</label>
+          <textarea id="rma-customer-notes" name="customerNotes" rows="3" placeholder="Describe the physical condition, defect behavior, or packaging issue..." required></textarea>
+        </div>
+
+        <div class="field">
+          <label for="rma-photo-input">Evidence photo <span id="rma-photo-hint" class="label-required">(required for transit damage · JPEG/PNG/WEBP up to 5 MB)</span></label>
+          <div class="dropzone" id="rma-dropzone" tabindex="0" role="button" aria-label="Upload damage proof photo">
+            <input type="file" id="rma-photo-input" name="proofImage" accept="image/jpeg,image/png,image/webp" hidden />
+            <div class="dropzone-prompt" id="rma-dropzone-prompt">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span class="dropzone-text">Drop an image here, or <strong>browse</strong></span>
+            </div>
+            <div class="dropzone-preview" id="rma-dropzone-preview" hidden>
+              <img id="rma-preview-img" src="data:image/svg+xml;charset=UTF-8,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'1'%20height%3D'1'%2F%3E" alt="Uploaded damage evidence preview" />
+              <div class="dropzone-preview-meta">
+                <span id="rma-preview-filename" class="mono"></span>
+                <button type="button" class="link-btn" id="btn-remove-photo">Remove</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Policy & Refund Estimate Preview -->
+        <div class="policy-preview-box" id="rma-policy-preview" aria-live="polite"></div>
+
+        <!-- Triage Progress State -->
+        <div class="triage-progress" id="rma-triage-loader" hidden aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <div>
+            <div class="triage-progress-title">Running Multimodal AI Triage &amp; Policy RAG...</div>
+            <div class="triage-progress-sub">Inspecting evidence photo, evaluating policy rules, and computing risk score.</div>
+          </div>
+        </div>
+
+        <!-- Immediate Triage Result -->
+        <div class="triage-result" id="rma-triage-result" hidden aria-live="polite"></div>
+
+        <div class="modal-footer" id="rma-modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-rma">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-rma">Submit return request</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Support Agent Slide-Over Inspection Drawer -->
+  <div class="drawer-backdrop" id="inspection-drawer-backdrop" hidden>
+    <aside class="slide-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-rma-title">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-meta" id="drawer-rma-meta"></div>
+          <h2 class="drawer-title mono" id="drawer-rma-title">RMA Inspection</h2>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="Close AI inspection drawer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- Command Palette (⌘K / /) -->
+  <div class="modal-backdrop cmdk-backdrop" id="cmdk-backdrop" hidden>
+    <div class="cmdk-dialog" role="dialog" aria-modal="true" aria-label="Quick command palette">
+      <div class="cmdk-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input
+          type="text"
+          id="cmdk-input"
+          class="cmdk-input"
+          placeholder="Jump to RMA code, SKU, customer, view, or workspace..."
+          autocomplete="off"
+          aria-label="Search commands and records"
+        />
+        <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <div class="cmdk-results" id="cmdk-results" role="listbox"></div>
+      <div class="cmdk-footer">
+        <span><kbd class="kbd-hint">↑</kbd> <kbd class="kbd-hint">↓</kbd> Navigate</span>
+        <span><kbd class="kbd-hint">↵</kbd> Open</span>
+        <span><kbd class="kbd-hint">ESC</kbd> Close</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Evidence Photo Lightbox -->
+  <div class="modal-backdrop lightbox-backdrop" id="lightbox-backdrop" hidden>
+    <div class="lightbox-dialog" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+      <div class="lightbox-bar">
+        <div class="lightbox-title-wrap">
+          <span class="lightbox-title" id="lightbox-title">Evidence Inspection</span>
+          <span class="lightbox-sub" id="lightbox-sub"></span>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-lightbox-zoom">Zoom 2× (Fit)</button>
+          <button type="button" class="icon-btn" id="btn-close-lightbox" aria-label="Close evidence lightbox">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="lightbox-stage" id="lightbox-stage">
+        <img id="lightbox-img" src="data:image/svg+xml;charset=UTF-8,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'1'%20height%3D'1'%2F%3E" alt="Full-resolution evidence inspection" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Product Detail & Variant Gallery Modal -->
+  <div class="modal-backdrop" id="product-detail-backdrop" hidden>
+    <div class="modal-dialog modal-xl" role="dialog" aria-modal="true" aria-labelledby="pdp-title">
+      <div class="modal-header">
+        <div>
+          <span class="shop-sku mono" id="pdp-sku"></span>
+          <h2 class="modal-title" id="pdp-title">Product Details</h2>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-pdp" aria-label="Close product details">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="pdp-body" class="pdp-grid"></div>
+    </div>
+  </div>
+
+  <!-- Slide-Over Shopping Cart Drawer -->
+  <div class="drawer-backdrop" id="cart-drawer-backdrop" hidden>
+    <aside class="slide-drawer cart-drawer" role="dialog" aria-modal="true" aria-labelledby="cart-drawer-title">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-meta" id="cart-drawer-meta">IntelliReturn Storefront</div>
+          <h2 class="drawer-title" id="cart-drawer-title">Shopping Cart</h2>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-cart-drawer" aria-label="Close shopping cart">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="drawer-body" id="cart-drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>
+</body>
+</html>

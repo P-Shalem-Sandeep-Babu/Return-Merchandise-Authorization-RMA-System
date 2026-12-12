@@ -1,0 +1,28 @@
+server:
+  port: ${PORT:3000}
+
+spring:
+  application:
+    name: intellireturn-enterprise-rma
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:intellireturn_rma}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&createDatabaseIfNotExist=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:12345}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  servlet:
+    multipart:
+      max-file-size: 8MB
+      max-request-size: 10MB
+
+springdoc:
+  api-docs:
+    path: /api/openapi.json
+  swagger-ui:
+    path: /api/docs
+
+intellireturn:
+  gemini-api-key: ${GEMINI_API_KEY:}
+  jwt-secret: ${JWT_SECRET:}
+  allow-workspace-switch: ${ALLOW_WORKSPACE_SWITCH:false}
+  uploads-dir: ./uploads
+  assets-dir: ./assets

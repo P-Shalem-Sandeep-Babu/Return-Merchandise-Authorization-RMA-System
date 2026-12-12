@@ -1,0 +1,753 @@
+package com.intellireturn.rma.repository;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.intellireturn.rma.domain.RmaEnums.*;
+import com.intellireturn.rma.domain.RmaExceptions.OptimisticLockException;
+import com.intellireturn.rma.domain.RmaModels.*;
+import com.intellireturn.rma.service.PasswordHashService;
+import com.intellireturn.rma.service.RmaEngineService;
+import jakarta.annotation.PostConstruct;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+@Repository
+public class MySqlRmaRepository {
+  private static final Map<UserRole, String[]> ROLE_META = Map.of(
+      UserRole.CUSTOMER, new String[] { "Customer", "Customer Portal (Orders & Returns)" },
+      UserRole.SUPPORT_AGENT, new String[] { "Support Agent", "Support Operations (Triage Queue & Analytics)" },
+      UserRole.ADMIN, new String[] { "Admin", "Admin Operations (Triage Queue & Analytics)" },
+      UserRole.WAREHOUSE_OPS, new String[] { "Warehouse Ops", "Warehouse Ops (Gate 4B Dock Receiving)" }
+  );
+
+  private final JdbcTemplate jdbc;
+  private final ObjectMapper mapper;
+  private final RmaEngineService engine;
+  private final PasswordHashService passwordHashService;
+  private final Path uploadsDir;
+
+  public MySqlRmaRepository(
+      JdbcTemplate jdbc,
+      ObjectMapper mapper,
+      RmaEngineService engine,
+      PasswordHashService passwordHashService,
+      @Value("${intellireturn.uploads-dir:./uploads}") String uploadsDir
+  ) {
+    this.jdbc = jdbc;
+    this.mapper = mapper;
+    this.engine = engine;
+    this.passwordHashService = passwordHashService;
+    this.uploadsDir = Path.of(uploadsDir).toAbsolutePath().normalize();
+  }
+
+  @PostConstruct
+  public void ensureSchemaCompatibility() {
+    ensureColumn("users", "store_credit_balance",
+        "ALTER TABLE `users` ADD COLUMN `store_credit_balance` DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER `fraud_risk_score`");
+    ensureColumn("rma_requests", "fraud_signals",
+        "ALTER TABLE `rma_requests` ADD COLUMN `fraud_signals` JSON NULL AFTER `fraud_risk_score`");
+    ensureColumn("rma_requests", "store_credit_credited",
+        "ALTER TABLE `rma_requests` ADD COLUMN `store_credit_credited` TINYINT(1) NOT NULL DEFAULT 0 AFTER `fraud_signals`");
+    seedDefaultPersonasIfEmpty();
+  }
+
+  private void ensureColumn(String table, String column, String ddl) {
+    try {
+      Integer count = jdbc.queryForObject(
+          "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+          Integer.class,
+          table,
+          column
+      );
+      if (count != null && count == 0) {
+        jdbc.execute(ddl);
+      }
+    } catch (Exception ignored) {
+      // Table may not exist yet in unit test H2/mock contexts
+    }
+  }
+
+  private void seedDefaultPersonasIfEmpty() {
+    try {
+      Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM users", Integer.class);
+      if (count != null && count > 0) return;
+
+      var rahul = passwordHashService.hashPassword("Demo@1234");
+      var priya = passwordHashService.hashPassword("Demo@1234");
+      var vikram = passwordHashService.hashPassword("Demo@1234");
+
+      jdbc.update(
+          "INSERT INTO users (id, full_name, email, role, password_salt, password_hash, fraud_risk_score, store_credit_balance) VALUES (?, ?, ?, ?, ?, ?, 0, 1500.00)",
+          "usr-rahul", "Rahul Sharma", "rahul.sharma@gmail.com", "CUSTOMER", rahul.salt(), rahul.hash()
+      );
+      jdbc.update(
+          "INSERT INTO users (id, full_name, email, role, password_salt, password_hash, fraud_risk_score, store_credit_balance) VALUES (?, ?, ?, ?, ?, ?, 0, 0.00)",
+          "usr-priya", "Priya Nair", "priya.nair@support.intellireturn", "SUPPORT_AGENT", priya.salt(), priya.hash()
+      );
+      jdbc.update(
+          "INSERT INTO users (id, full_name, email, role, password_salt, password_hash, fraud_risk_score, store_credit_balance) VALUES (?, ?, ?, ?, ?, ?, 0, 0.00)",
+          "usr-vikram", "Vikram Deshmukh", "vikram.deshmukh@warehouse.intellireturn", "WAREHOUSE_OPS", vikram.salt(), vikram.hash()
+      );
+    } catch (Exception ignored) {
+      // Ignore if schema not created in test profile
+    }
+  }
+
+  public List<WorkspacePersona> getWorkspacePersonas() {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT id, full_name, email, role FROM users WHERE id IN ('usr-rahul', 'usr-priya', 'usr-vikram') ORDER BY FIELD(id, 'usr-rahul', 'usr-priya', 'usr-vikram')"
+    );
+    List<WorkspacePersona> out = new ArrayList<>();
+    for (Map<String, Object> r : rows) {
+      String fullName = String.valueOf(r.get("full_name"));
+      UserRole role = UserRole.valueOf(String.valueOf(r.get("role")));
+      String[] meta = ROLE_META.getOrDefault(role, new String[] { role.name(), role.name() });
+      String[] parts = fullName.trim().split("\\s+");
+      String initials = parts.length >= 2
+          ? ("" + parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase(Locale.ROOT)
+          : fullName.substring(0, Math.min(2, fullName.length())).toUpperCase(Locale.ROOT);
+      out.add(new WorkspacePersona(
+          String.valueOf(r.get("id")),
+          fullName,
+          String.valueOf(r.get("email")),
+          role,
+          initials,
+          meta[0],
+          meta[1]
+      ));
+    }
+    return out;
+  }
+
+  public List<ShopProduct> getShopProducts() {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT * FROM products ORDER BY (variants IS NOT NULL) DESC, price DESC"
+    );
+    List<ShopProduct> list = new ArrayList<>();
+    for (Map<String, Object> row : rows) {
+      ShopProduct p = new ShopProduct();
+      p.id = String.valueOf(row.get("id"));
+      p.sku = String.valueOf(row.get("sku"));
+      p.name = String.valueOf(row.get("name"));
+      p.brand = row.get("brand") != null ? String.valueOf(row.get("brand")) : "IntelliReturn Direct";
+      p.category = String.valueOf(row.get("category"));
+      p.price = toDouble(row.get("price"));
+      p.mrp = row.get("mrp") != null ? toDouble(row.get("mrp")) : null;
+      p.sellableStock = toInt(row.get("sellable_stock"));
+      p.returnWindowDays = toInt(row.get("return_window_days"));
+      p.isReturnable = toBool(row.get("is_returnable"));
+      p.referenceImageUrl = row.get("reference_image_url") != null ? String.valueOf(row.get("reference_image_url")) : null;
+      p.description = row.get("description") != null ? String.valueOf(row.get("description")) : null;
+      p.specs = parseJson(row.get("specs"), new TypeReference<>() {}, List.of());
+      p.variants = parseJson(row.get("variants"), new TypeReference<>() {}, List.of());
+      if (p.variants.isEmpty()) {
+        ProductVariant v = new ProductVariant();
+        v.id = "var-" + p.sku.toLowerCase(Locale.ROOT) + "-std";
+        v.name = "Standard Edition";
+        v.storage = "Standard";
+        v.price = p.price;
+        v.mrp = p.mrp != null ? p.mrp : Math.round(p.price * 1.15);
+        v.stock = p.sellableStock;
+        v.images = p.referenceImageUrl != null ? List.of(p.referenceImageUrl) : List.of();
+        p.variants = List.of(v);
+      }
+      list.add(p);
+    }
+    return list;
+  }
+
+  public record CheckoutItemRequest(String productId, String variantId, int quantity) {}
+
+  @Transactional
+  public OrderRecord createCustomerOrder(String customerId, List<CheckoutItemRequest> items) {
+    if (items == null || items.isEmpty()) {
+      throw new IllegalArgumentException("At least one product is required to place an order.");
+    }
+
+    List<OrderItemRecord> orderItems = new ArrayList<>();
+    double totalAmount = 0.0;
+
+    for (CheckoutItemRequest req : items) {
+      int qty = Math.max(1, req.quantity());
+      List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM products WHERE id = ? LIMIT 1 FOR UPDATE", req.productId());
+      if (rows.isEmpty()) {
+        throw new IllegalArgumentException("Product \"" + req.productId() + "\" not found.");
+      }
+      Map<String, Object> prod = rows.getFirst();
+      List<ProductVariant> variants = parseJson(prod.get("variants"), new TypeReference<>() {}, new ArrayList<>());
+      ProductVariant chosen = null;
+      if (req.variantId() != null && !req.variantId().isBlank()) {
+        chosen = variants.stream().filter(v -> req.variantId().equals(v.id)).findFirst().orElse(null);
+      }
+      if (chosen == null && !variants.isEmpty()) {
+        chosen = variants.getFirst();
+      }
+
+      int available = chosen != null ? chosen.stock : toInt(prod.get("sellable_stock"));
+      if (available < qty) {
+        throw new IllegalStateException("Insufficient stock for " + prod.get("name") + " (" + available + " available, " + qty + " requested).");
+      }
+
+      if (chosen != null) {
+        chosen.stock = Math.max(0, chosen.stock - qty);
+      }
+      int nextTotalStock = Math.max(0, toInt(prod.get("sellable_stock")) - qty);
+      int currentVersion = toInt(prod.get("version"));
+      String nextVariantsJson = variants.isEmpty() ? null : writeJson(variants);
+      int updated = jdbc.update(
+          "UPDATE products SET sellable_stock = ?, variants = ?, version = ? WHERE id = ? AND version = ?",
+          nextTotalStock, nextVariantsJson, currentVersion + 1, prod.get("id"), currentVersion
+      );
+      if (updated == 0) {
+        throw new OptimisticLockException("ProductInventory", String.valueOf(prod.get("sku")));
+      }
+
+      double unitPrice = chosen != null ? chosen.price : toDouble(prod.get("price"));
+      String variantName = chosen != null ? (chosen.name + " · " + chosen.storage) : null;
+      String refImg = (chosen != null && chosen.images != null && !chosen.images.isEmpty())
+          ? chosen.images.getFirst()
+          : (prod.get("reference_image_url") != null ? String.valueOf(prod.get("reference_image_url")) : null);
+
+      totalAmount += unitPrice * qty;
+      OrderItemRecord oi = new OrderItemRecord();
+      oi.id = "oi-" + UUID.randomUUID().toString().substring(0, 8);
+      oi.productId = String.valueOf(prod.get("id"));
+      oi.productName = String.valueOf(prod.get("name"));
+      oi.sku = String.valueOf(prod.get("sku"));
+      oi.category = String.valueOf(prod.get("category"));
+      oi.unitPrice = unitPrice;
+      oi.quantityPurchased = qty;
+      oi.quantityReturned = 0;
+      oi.isReturnable = toBool(prod.get("is_returnable"));
+      oi.returnWindowDays = toInt(prod.get("return_window_days"));
+      oi.referenceImageUrl = refImg;
+      oi.variantId = chosen != null ? chosen.id : null;
+      oi.variantName = variantName;
+      orderItems.add(oi);
+    }
+
+    String todayIso = LocalDate.now().toString();
+    String orderId = "ord-" + UUID.randomUUID().toString().substring(0, 6);
+    String orderNumber = "ORD-2026-" + (1000 + new Random().nextInt(9000));
+    totalAmount = RmaEngineService.round2(totalAmount);
+
+    jdbc.update(
+        "INSERT INTO orders (id, order_number, customer_id, delivered_date, total_amount, status) VALUES (?, ?, ?, ?, ?, 'DELIVERED')",
+        orderId, orderNumber, customerId, todayIso, totalAmount
+    );
+
+    for (OrderItemRecord item : orderItems) {
+      jdbc.update(
+          "INSERT INTO order_items (id, order_id, product_id, product_name, sku, category, unit_price, quantity_purchased, quantity_returned, is_returnable, return_window_days, reference_image_url, variant_id, variant_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+          item.id, orderId, item.productId, item.productName, item.sku, item.category,
+          item.unitPrice, item.quantityPurchased, item.isReturnable ? 1 : 0, item.returnWindowDays,
+          item.referenceImageUrl, item.variantId, item.variantName
+      );
+    }
+
+    OrderRecord ord = new OrderRecord();
+    ord.id = orderId;
+    ord.orderNumber = orderNumber;
+    ord.customerId = customerId;
+    ord.deliveredDate = todayIso;
+    ord.totalAmount = totalAmount;
+    ord.orderItems = orderItems;
+    return ord;
+  }
+
+  @Transactional
+  public String dispatchReplacementUnit(String productId, String exchangeVariant, int quantity) {
+    int qty = Math.max(1, quantity);
+    List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM products WHERE id = ? LIMIT 1 FOR UPDATE", productId);
+    if (rows.isEmpty()) return null;
+    Map<String, Object> prod = rows.getFirst();
+    List<ProductVariant> variants = parseJson(prod.get("variants"), new TypeReference<>() {}, new ArrayList<>());
+    ProductVariant targetVar = null;
+    if (exchangeVariant != null && !exchangeVariant.isBlank()) {
+      for (ProductVariant v : variants) {
+        if ((v.name + " · " + v.storage).equals(exchangeVariant) || v.name.equals(exchangeVariant)) {
+          targetVar = v;
+          break;
+        }
+      }
+    }
+    if (targetVar == null && !variants.isEmpty()) targetVar = variants.getFirst();
+    if (targetVar != null) {
+      targetVar.stock = Math.max(0, targetVar.stock - qty);
+    }
+    int nextSellable = Math.max(0, toInt(prod.get("sellable_stock")) - qty);
+    int curVer = toInt(prod.get("version"));
+    jdbc.update(
+        "UPDATE products SET sellable_stock = ?, variants = ?, version = ? WHERE id = ? AND version = ?",
+        nextSellable, variants.isEmpty() ? null : writeJson(variants), curVer + 1, prod.get("id"), curVer
+    );
+    return "Outbound exchange unit dispatched (" + (exchangeVariant != null ? exchangeVariant : (targetVar != null ? targetVar.name : "Standard")) + ", sellable_stock -" + qty + ")";
+  }
+
+  public UserRecord findUserByEmail(String email) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT id, full_name, email, role, password_salt, password_hash, store_credit_balance, fraud_risk_score FROM users WHERE email = ? LIMIT 1",
+        email.toLowerCase(Locale.ROOT)
+    );
+    return rows.isEmpty() ? null : mapUserRow(rows.getFirst());
+  }
+
+  public UserRecord findUserById(String id) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT id, full_name, email, role, password_salt, password_hash, store_credit_balance, fraud_risk_score FROM users WHERE id = ? LIMIT 1",
+        id
+    );
+    return rows.isEmpty() ? null : mapUserRow(rows.getFirst());
+  }
+
+  public UserRecord createUser(UserRecord user) {
+    jdbc.update(
+        "INSERT INTO users (id, full_name, email, role, password_salt, password_hash, fraud_risk_score, store_credit_balance) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+        user.id, user.fullName, user.email.toLowerCase(Locale.ROOT), user.role.name(),
+        user.passwordSalt, user.passwordHash, user.storeCreditBalance
+    );
+    return user;
+  }
+
+  public void createSampleOrderForCustomer(String customerId) {
+    List<Map<String, Object>> prods = jdbc.queryForList("SELECT * FROM products WHERE is_returnable = 1 LIMIT 1");
+    if (prods.isEmpty()) return;
+    Map<String, Object> prod = prods.getFirst();
+    String todayIso = LocalDate.now().toString();
+    String orderId = "ord-" + UUID.randomUUID().toString().substring(0, 6);
+    String orderNumber = "ORD-2026-" + (9000 + new Random().nextInt(900));
+    double price = toDouble(prod.get("price"));
+
+    jdbc.update(
+        "INSERT INTO orders (id, order_number, customer_id, delivered_date, total_amount, status) VALUES (?, ?, ?, ?, ?, 'DELIVERED')",
+        orderId, orderNumber, customerId, todayIso, price
+    );
+    jdbc.update(
+        "INSERT INTO order_items (id, order_id, product_id, product_name, sku, category, unit_price, quantity_purchased, quantity_returned, is_returnable, return_window_days, reference_image_url) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?)",
+        "oi-" + UUID.randomUUID().toString().substring(0, 8),
+        orderId, prod.get("id"), prod.get("name"), prod.get("sku"), prod.get("category"),
+        price, toInt(prod.get("return_window_days")), prod.get("reference_image_url")
+    );
+  }
+
+  public List<OrderRecord> getOrdersByCustomerId(String customerId) {
+    List<Map<String, Object>> orderRows = jdbc.queryForList(
+        "SELECT * FROM orders WHERE customer_id = ? ORDER BY delivered_date DESC, created_at DESC",
+        customerId
+    );
+    if (orderRows.isEmpty()) return List.of();
+    List<String> orderIds = orderRows.stream().map(r -> String.valueOf(r.get("id"))).toList();
+    String placeholders = String.join(",", Collections.nCopies(orderIds.size(), "?"));
+    List<Map<String, Object>> itemRows = jdbc.queryForList(
+        "SELECT * FROM order_items WHERE order_id IN (" + placeholders + ")",
+        orderIds.toArray()
+    );
+
+    Map<String, List<OrderItemRecord>> byOrder = new HashMap<>();
+    for (Map<String, Object> row : itemRows) {
+      byOrder.computeIfAbsent(String.valueOf(row.get("order_id")), k -> new ArrayList<>())
+          .add(mapOrderItem(row));
+    }
+
+    List<OrderRecord> result = new ArrayList<>();
+    for (Map<String, Object> o : orderRows) {
+      OrderRecord rec = new OrderRecord();
+      rec.id = String.valueOf(o.get("id"));
+      rec.orderNumber = String.valueOf(o.get("order_number"));
+      rec.customerId = String.valueOf(o.get("customer_id"));
+      rec.deliveredDate = String.valueOf(o.get("delivered_date")).substring(0, 10);
+      rec.totalAmount = toDouble(o.get("total_amount"));
+      rec.orderItems = byOrder.getOrDefault(rec.id, List.of());
+      result.add(rec);
+    }
+    return result;
+  }
+
+  public OrderRecord findOrderForCustomer(String orderId, String customerId) {
+    List<Map<String, Object>> orderRows = jdbc.queryForList(
+        "SELECT * FROM orders WHERE id = ? AND customer_id = ? LIMIT 1",
+        orderId, customerId
+    );
+    if (orderRows.isEmpty()) return null;
+    Map<String, Object> o = orderRows.getFirst();
+    List<Map<String, Object>> itemRows = jdbc.queryForList(
+        "SELECT * FROM order_items WHERE order_id = ?",
+        orderId
+    );
+    OrderRecord rec = new OrderRecord();
+    rec.id = String.valueOf(o.get("id"));
+    rec.orderNumber = String.valueOf(o.get("order_number"));
+    rec.customerId = String.valueOf(o.get("customer_id"));
+    rec.deliveredDate = String.valueOf(o.get("delivered_date")).substring(0, 10);
+    rec.totalAmount = toDouble(o.get("total_amount"));
+    rec.orderItems = itemRows.stream().map(this::mapOrderItem).toList();
+    return rec;
+  }
+
+  public void incrementOrderItemReturned(String orderItemId, int deltaQty) {
+    jdbc.update(
+        "UPDATE order_items SET quantity_returned = quantity_returned + ? WHERE id = ?",
+        deltaQty, orderItemId
+    );
+  }
+
+  public int[] getCustomerReturnStats(String customerId) {
+    Timestamp thirtyDaysAgo = Timestamp.from(Instant.now().minusSeconds(30L * 24 * 3600));
+    Integer risk = jdbc.queryForObject(
+        "SELECT fraud_risk_score FROM users WHERE id = ? LIMIT 1",
+        Integer.class,
+        customerId
+    );
+    Integer count30d = jdbc.queryForObject(
+        "SELECT COUNT(*) FROM rma_requests WHERE customer_id = ? AND created_at >= ?",
+        Integer.class,
+        customerId, thirtyDaysAgo
+    );
+    return new int[] { count30d != null ? count30d : 0, risk != null ? risk : 0 };
+  }
+
+  public void updateUserFraudRiskScore(String customerId, int newScore) {
+    int clamped = Math.max(0, Math.min(100, newScore));
+    jdbc.update("UPDATE users SET fraud_risk_score = ? WHERE id = ?", clamped, customerId);
+  }
+
+  public double getUserStoreCreditBalance(String userId) {
+    List<Double> rows = jdbc.query(
+        "SELECT store_credit_balance FROM users WHERE id = ? LIMIT 1",
+        (rs, idx) -> rs.getDouble("store_credit_balance"),
+        userId
+    );
+    return rows.isEmpty() ? 0.0 : RmaEngineService.round2(rows.getFirst());
+  }
+
+  @Transactional
+  public double adjustUserStoreCreditBalance(String userId, double delta) {
+    List<Double> rows = jdbc.query(
+        "SELECT store_credit_balance FROM users WHERE id = ? LIMIT 1 FOR UPDATE",
+        (rs, idx) -> rs.getDouble("store_credit_balance"),
+        userId
+    );
+    double current = rows.isEmpty() ? 0.0 : rows.getFirst();
+    double next = RmaEngineService.round2(Math.max(0.0, current + delta));
+    jdbc.update("UPDATE users SET store_credit_balance = ? WHERE id = ?", next, userId);
+    return next;
+  }
+
+  public List<RmaRecord> getRmasByCustomerId(String customerId) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT * FROM rma_requests WHERE customer_id = ? ORDER BY created_at DESC",
+        customerId
+    );
+    return attachAuditLogs(rows);
+  }
+
+  public List<RmaRecord> getAllRmas() {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT * FROM rma_requests ORDER BY created_at DESC"
+    );
+    return attachAuditLogs(rows);
+  }
+
+  public RmaRecord findRmaByIdOrCode(String idOrCode) {
+    String trimmed = idOrCode == null ? "" : idOrCode.trim();
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT * FROM rma_requests WHERE id = ? OR UPPER(rma_code) = UPPER(?) LIMIT 1",
+        trimmed, trimmed
+    );
+    List<RmaRecord> attached = attachAuditLogs(rows);
+    return attached.isEmpty() ? null : attached.getFirst();
+  }
+
+  public String[] allocateNextRmaCode() {
+    List<String> codes = jdbc.queryForList("SELECT rma_code FROM rma_requests", String.class);
+    return engine.allocateNextRmaCode(codes);
+  }
+
+  @Transactional
+  public RmaRecord createRma(RmaRecord r) {
+    jdbc.update(
+        """
+        INSERT INTO rma_requests (
+          id, rma_code, order_id, order_number, order_item_id, customer_id, customer_name, customer_email,
+          product_id, product_name, sku, category, quantity, unit_price, refund_amount, restocking_fee,
+          status, reason_code, customer_notes, proof_image_url, reference_image_url, variant_name, exchange_variant, tracking_number,
+          ai_recommended_action, ai_reasoning_summary, vision_damage_detected, vision_confidence_score,
+          vision_findings, fraud_risk_score, fraud_signals, store_credit_credited, cited_policy_clauses, resolution_type, warehouse_inspection,
+          version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """,
+        r.id, r.rmaCode, r.orderId, r.orderNumber, r.orderItemId, r.customerId, r.customerName, r.customerEmail,
+        r.productId, r.productName, r.sku, r.category, r.quantity, r.unitPrice, r.refundAmount, r.restockingFee,
+        r.status.name(), r.reasonCode.name(), r.customerNotes, r.proofImageUrl, r.referenceImageUrl, r.variantName,
+        r.exchangeVariant, r.trackingNumber, r.aiRecommendedAction.name(), r.aiReasoningSummary,
+        r.visionDamageDetected ? 1 : 0, r.visionConfidenceScore, r.visionFindings, r.fraudRiskScore,
+        r.fraudSignals != null && !r.fraudSignals.isEmpty() ? writeJson(r.fraudSignals) : null,
+        r.storeCreditCredited ? 1 : 0, writeJson(r.citedPolicyClauses), r.resolutionType.name(),
+        r.warehouseInspection != null ? writeJson(r.warehouseInspection) : null,
+        toSqlTimestamp(r.createdAt), toSqlTimestamp(r.updatedAt)
+    );
+
+    for (AuditLogEntry log : r.auditLogs) {
+      insertAuditLog(r.id, log);
+    }
+    r.version = 1;
+    return r;
+  }
+
+  @Transactional
+  public RmaRecord updateRmaAndAppendLogs(RmaRecord rma, List<AuditLogEntry> newLogs) {
+    int currentVersion = rma.version != null ? rma.version : 1;
+    int updated = jdbc.update(
+        """
+        UPDATE rma_requests
+        SET status = ?, resolution_type = ?, restocking_fee = ?, refund_amount = ?,
+            tracking_number = ?, warehouse_inspection = ?, store_credit_credited = ?, updated_at = ?, version = ?
+        WHERE id = ? AND version = ?
+        """,
+        rma.status.name(),
+        rma.resolutionType.name(),
+        rma.restockingFee,
+        rma.refundAmount,
+        rma.trackingNumber,
+        rma.warehouseInspection != null ? writeJson(rma.warehouseInspection) : null,
+        rma.storeCreditCredited ? 1 : 0,
+        toSqlTimestamp(rma.updatedAt),
+        currentVersion + 1,
+        rma.id,
+        currentVersion
+    );
+    if (updated == 0) {
+      throw new OptimisticLockException("RmaRequest", rma.rmaCode != null ? rma.rmaCode : rma.id);
+    }
+    rma.version = currentVersion + 1;
+    for (AuditLogEntry log : newLogs) {
+      insertAuditLog(rma.id, log);
+    }
+    return rma;
+  }
+
+  public InventoryRecord getInventoryBySku(String sku, String fallbackProductName) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT sku, name, sellable_stock, refurb_stock, scrap_count, version FROM products WHERE sku = ? LIMIT 1",
+        sku
+    );
+    InventoryRecord inv = new InventoryRecord();
+    if (rows.isEmpty()) {
+      inv.sku = sku;
+      inv.productName = fallbackProductName != null ? fallbackProductName : sku;
+      inv.version = 1;
+      return inv;
+    }
+    Map<String, Object> d = rows.getFirst();
+    inv.sku = String.valueOf(d.get("sku"));
+    inv.productName = String.valueOf(d.get("name"));
+    inv.sellableStock = toInt(d.get("sellable_stock"));
+    inv.refurbStock = toInt(d.get("refurb_stock"));
+    inv.scrapCount = toInt(d.get("scrap_count"));
+    inv.version = toInt(d.get("version"));
+    return inv;
+  }
+
+  public InventoryRecord updateInventoryBySku(String sku, InventoryRecord updated) {
+    int currentVersion = updated.version;
+    int affected = jdbc.update(
+        "UPDATE products SET sellable_stock = ?, refurb_stock = ?, scrap_count = ?, version = ? WHERE sku = ? AND version = ?",
+        updated.sellableStock, updated.refurbStock, updated.scrapCount, currentVersion + 1, sku, currentVersion
+    );
+    if (affected == 0) {
+      throw new OptimisticLockException("ProductInventory", sku);
+    }
+    updated.version = currentVersion + 1;
+    return updated;
+  }
+
+  public String saveProofImage(byte[] bytes, String mimeType) throws IOException {
+    Files.createDirectories(uploadsDir);
+    String ext = "image/png".equals(mimeType) ? "png" : "image/webp".equals(mimeType) ? "webp" : "jpg";
+    String fileId = "proof-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    Files.write(uploadsDir.resolve(fileId + "." + ext), bytes);
+    return "/api/uploads/" + fileId;
+  }
+
+  public record UploadedProof(byte[] bytes, String mimeType) {}
+
+  public UploadedProof loadProofImage(String id) throws IOException {
+    String safeId = id.replaceAll("[^a-zA-Z0-9_-]", "");
+    List<String[]> candidates = List.of(
+        new String[] { "jpg", "image/jpeg" },
+        new String[] { "png", "image/png" },
+        new String[] { "webp", "image/webp" }
+    );
+    for (String[] c : candidates) {
+      Path p = uploadsDir.resolve(safeId + "." + c[0]);
+      if (Files.exists(p)) {
+        return new UploadedProof(Files.readAllBytes(p), c[1]);
+      }
+    }
+    return null;
+  }
+
+  private void insertAuditLog(String rmaId, AuditLogEntry log) {
+    jdbc.update(
+        "INSERT INTO rma_audit_logs (id, rma_id, from_status, to_status, actor_type, actor_name, remarks, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        log.id, rmaId, log.fromStatus != null ? log.fromStatus.name() : null, log.toStatus.name(),
+        log.actorType.name(), log.actorName, log.remarks, toSqlTimestamp(log.timestamp)
+    );
+  }
+
+  private List<RmaRecord> attachAuditLogs(List<Map<String, Object>> rmaRows) {
+    if (rmaRows.isEmpty()) return List.of();
+    List<String> rmaIds = rmaRows.stream().map(r -> String.valueOf(r.get("id"))).toList();
+    String placeholders = String.join(",", Collections.nCopies(rmaIds.size(), "?"));
+    List<Map<String, Object>> logRows = jdbc.queryForList(
+        "SELECT * FROM rma_audit_logs WHERE rma_id IN (" + placeholders + ") ORDER BY timestamp ASC",
+        rmaIds.toArray()
+    );
+
+    Map<String, List<AuditLogEntry>> logsByRma = new HashMap<>();
+    for (Map<String, Object> l : logRows) {
+      AuditLogEntry e = new AuditLogEntry();
+      e.id = String.valueOf(l.get("id"));
+      e.fromStatus = l.get("from_status") != null ? RmaStatus.valueOf(String.valueOf(l.get("from_status"))) : null;
+      e.toStatus = RmaStatus.valueOf(String.valueOf(l.get("to_status")));
+      e.actorType = ActorType.valueOf(String.valueOf(l.get("actor_type")));
+      e.actorName = String.valueOf(l.get("actor_name"));
+      e.remarks = l.get("remarks") != null ? String.valueOf(l.get("remarks")) : "";
+      e.timestamp = toIsoString(l.get("timestamp"));
+      logsByRma.computeIfAbsent(String.valueOf(l.get("rma_id")), k -> new ArrayList<>()).add(e);
+    }
+
+    List<RmaRecord> out = new ArrayList<>();
+    for (Map<String, Object> row : rmaRows) {
+      RmaRecord r = new RmaRecord();
+      r.id = String.valueOf(row.get("id"));
+      r.rmaCode = String.valueOf(row.get("rma_code"));
+      r.orderId = String.valueOf(row.get("order_id"));
+      r.orderNumber = String.valueOf(row.get("order_number"));
+      r.orderItemId = String.valueOf(row.get("order_item_id"));
+      r.customerId = String.valueOf(row.get("customer_id"));
+      r.customerName = String.valueOf(row.get("customer_name"));
+      r.customerEmail = String.valueOf(row.get("customer_email"));
+      r.productId = String.valueOf(row.get("product_id"));
+      r.productName = String.valueOf(row.get("product_name"));
+      r.sku = String.valueOf(row.get("sku"));
+      r.category = String.valueOf(row.get("category"));
+      r.quantity = toInt(row.get("quantity"));
+      r.unitPrice = toDouble(row.get("unit_price"));
+      r.refundAmount = toDouble(row.get("refund_amount"));
+      r.restockingFee = toDouble(row.get("restocking_fee"));
+      r.status = RmaStatus.valueOf(String.valueOf(row.get("status")));
+      r.reasonCode = ReasonCode.valueOf(String.valueOf(row.get("reason_code")));
+      r.customerNotes = row.get("customer_notes") != null ? String.valueOf(row.get("customer_notes")) : "";
+      r.proofImageUrl = row.get("proof_image_url") != null ? String.valueOf(row.get("proof_image_url")) : null;
+      r.referenceImageUrl = row.get("reference_image_url") != null ? String.valueOf(row.get("reference_image_url")) : null;
+      r.variantName = row.get("variant_name") != null ? String.valueOf(row.get("variant_name")) : null;
+      r.exchangeVariant = row.get("exchange_variant") != null ? String.valueOf(row.get("exchange_variant")) : null;
+      r.trackingNumber = row.get("tracking_number") != null ? String.valueOf(row.get("tracking_number")) : "N/A";
+      r.aiRecommendedAction = AiRecommendedAction.valueOf(String.valueOf(row.get("ai_recommended_action")));
+      r.aiReasoningSummary = row.get("ai_reasoning_summary") != null ? String.valueOf(row.get("ai_reasoning_summary")) : "";
+      r.visionDamageDetected = toBool(row.get("vision_damage_detected"));
+      r.visionConfidenceScore = toDouble(row.get("vision_confidence_score"));
+      r.visionFindings = row.get("vision_findings") != null ? String.valueOf(row.get("vision_findings")) : "";
+      r.fraudRiskScore = toInt(row.get("fraud_risk_score"));
+      r.fraudSignals = parseJson(row.get("fraud_signals"), new TypeReference<>() {}, new ArrayList<>());
+      r.storeCreditCredited = toBool(row.get("store_credit_credited"));
+      r.citedPolicyClauses = parseJson(row.get("cited_policy_clauses"), new TypeReference<>() {}, List.of());
+      r.resolutionType = ResolutionType.valueOf(String.valueOf(row.get("resolution_type")));
+      r.createdAt = toIsoString(row.get("created_at"));
+      r.updatedAt = toIsoString(row.get("updated_at"));
+      r.version = toInt(row.get("version"));
+      r.auditLogs = logsByRma.getOrDefault(r.id, List.of());
+      r.warehouseInspection = parseJson(row.get("warehouse_inspection"), new TypeReference<>() {}, null);
+      out.add(r);
+    }
+    return out;
+  }
+
+  private UserRecord mapUserRow(Map<String, Object> row) {
+    UserRecord u = new UserRecord();
+    u.id = String.valueOf(row.get("id"));
+    u.fullName = String.valueOf(row.get("full_name"));
+    u.email = String.valueOf(row.get("email"));
+    u.role = UserRole.valueOf(String.valueOf(row.get("role")));
+    u.passwordSalt = String.valueOf(row.get("password_salt"));
+    u.passwordHash = String.valueOf(row.get("password_hash"));
+    u.storeCreditBalance = toDouble(row.get("store_credit_balance"));
+    u.fraudRiskScore = toInt(row.get("fraud_risk_score"));
+    return u;
+  }
+
+  private OrderItemRecord mapOrderItem(Map<String, Object> row) {
+    OrderItemRecord oi = new OrderItemRecord();
+    oi.id = String.valueOf(row.get("id"));
+    oi.productId = String.valueOf(row.get("product_id"));
+    oi.productName = String.valueOf(row.get("product_name"));
+    oi.sku = String.valueOf(row.get("sku"));
+    oi.category = String.valueOf(row.get("category"));
+    oi.unitPrice = toDouble(row.get("unit_price"));
+    oi.quantityPurchased = toInt(row.get("quantity_purchased"));
+    oi.quantityReturned = toInt(row.get("quantity_returned"));
+    oi.isReturnable = toBool(row.get("is_returnable"));
+    oi.returnWindowDays = toInt(row.get("return_window_days"));
+    oi.referenceImageUrl = row.get("reference_image_url") != null ? String.valueOf(row.get("reference_image_url")) : null;
+    oi.variantId = row.get("variant_id") != null ? String.valueOf(row.get("variant_id")) : null;
+    oi.variantName = row.get("variant_name") != null ? String.valueOf(row.get("variant_name")) : null;
+    return oi;
+  }
+
+  private <T> T parseJson(Object val, TypeReference<T> ref, T fallback) {
+    if (val == null) return fallback;
+    try {
+      String json = (val instanceof String s) ? s : mapper.writeValueAsString(val);
+      return mapper.readValue(json, ref);
+    } catch (Exception ex) {
+      return fallback;
+    }
+  }
+
+  private String writeJson(Object obj) {
+    try {
+      return mapper.writeValueAsString(obj);
+    } catch (Exception ex) {
+      throw new IllegalStateException("JSON serialization failed", ex);
+    }
+  }
+
+  private static int toInt(Object o) {
+    return o instanceof Number n ? n.intValue() : (o != null ? Integer.parseInt(String.valueOf(o)) : 0);
+  }
+
+  private static double toDouble(Object o) {
+    return o instanceof Number n ? n.doubleValue() : (o != null ? Double.parseDouble(String.valueOf(o)) : 0.0);
+  }
+
+  private static boolean toBool(Object o) {
+    if (o instanceof Boolean b) return b;
+    if (o instanceof Number n) return n.intValue() != 0;
+    return o != null && Boolean.parseBoolean(String.valueOf(o));
+  }
+
+  private static Timestamp toSqlTimestamp(String iso) {
+    if (iso == null || iso.isBlank()) return Timestamp.from(Instant.now());
+    try {
+      return Timestamp.from(Instant.parse(iso));
+    } catch (Exception ex) {
+      return Timestamp.from(Instant.now());
+    }
+  }
+
+  private static String toIsoString(Object ts) {
+    if (ts == null) return Instant.now().toString();
+    if (ts instanceof Timestamp t) return t.toInstant().toString();
+    return String.valueOf(ts);
+  }
+}

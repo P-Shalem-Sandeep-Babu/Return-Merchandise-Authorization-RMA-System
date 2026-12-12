@@ -1,0 +1,425 @@
+package com.intellireturn.rma.controller;
+
+import com.intellireturn.rma.domain.RmaEnums.*;
+import com.intellireturn.rma.domain.RmaExceptions.ApiException;
+import com.intellireturn.rma.domain.RmaModels.*;
+import com.intellireturn.rma.repository.MySqlRmaRepository;
+import com.intellireturn.rma.repository.MySqlRmaRepository.CheckoutItemRequest;
+import com.intellireturn.rma.security.JwtService.JwtPrincipal;
+import com.intellireturn.rma.service.AiTriageService;
+import com.intellireturn.rma.service.AiTriageService.MultimodalTriageInput;
+import com.intellireturn.rma.service.PdfSlipService;
+import com.intellireturn.rma.service.RmaEngineService;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.*;
+import org.springframework.http.*;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+
+@RestController
+public class ShopAndCustomerController {
+  private final MySqlRmaRepository repo;
+  private final RmaEngineService engine;
+  private final AiTriageService aiService;
+  private final PdfSlipService pdfService;
+
+  public ShopAndCustomerController(
+      MySqlRmaRepository repo,
+      RmaEngineService engine,
+      AiTriageService aiService,
+      PdfSlipService pdfService
+  ) {
+    this.repo = repo;
+    this.engine = engine;
+    this.aiService = aiService;
+    this.pdfService = pdfService;
+  }
+
+  @GetMapping("/api/shop/products")
+  public List<ShopProduct> getShopProducts() {
+    return repo.getShopProducts();
+  }
+
+  @GetMapping("/api/customer/wallet")
+  public Map<String, Object> getWallet(Authentication auth) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    return Map.of("storeCreditBalance", repo.getUserStoreCreditBalance(customer.sub()));
+  }
+
+  @SuppressWarnings("unchecked")
+  @PostMapping("/api/customer/orders")
+  public ResponseEntity<OrderRecord> placeOrder(Authentication auth, @RequestBody Map<String, Object> body) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    List<Map<String, Object>> rawItems = new ArrayList<>();
+    if (body.get("items") instanceof List<?> list) {
+      for (Object o : list) {
+        if (o instanceof Map<?, ?> m) rawItems.add((Map<String, Object>) m);
+      }
+    } else if (body.get("productId") != null) {
+      rawItems.add(Map.of(
+          "productId", body.get("productId"),
+          "variantId", body.getOrDefault("variantId", ""),
+          "quantity", body.getOrDefault("quantity", 1)
+      ));
+    }
+
+    List<CheckoutItemRequest> items = new ArrayList<>();
+    for (Map<String, Object> m : rawItems) {
+      String pid = String.valueOf(m.getOrDefault("productId", "")).trim();
+      if (pid.isBlank()) continue;
+      Object vidObj = m.get("variantId");
+      String vid = vidObj != null && !String.valueOf(vidObj).isBlank() ? String.valueOf(vidObj).trim() : null;
+      int qty = Math.max(1, Integer.parseInt(String.valueOf(m.getOrDefault("quantity", 1))));
+      items.add(new CheckoutItemRequest(pid, vid, qty));
+    }
+    if (items.isEmpty()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request", "Select at least one product to place an order.");
+    }
+
+    boolean applyStoreCredit = Boolean.TRUE.equals(body.get("applyStoreCredit"));
+    OrderRecord created = repo.createCustomerOrder(customer.sub(), items);
+    double walletBalance = repo.getUserStoreCreditBalance(customer.sub());
+    double storeCreditApplied = 0.0;
+    double remainingStoreCredit = walletBalance;
+    if (applyStoreCredit && walletBalance > 0) {
+      storeCreditApplied = RmaEngineService.round2(Math.min(walletBalance, created.totalAmount));
+      remainingStoreCredit = repo.adjustUserStoreCreditBalance(customer.sub(), -storeCreditApplied);
+    }
+
+    created.storeCreditApplied = storeCreditApplied;
+    created.netPayable = RmaEngineService.round2(Math.max(0.0, created.totalAmount - storeCreditApplied));
+    created.remainingStoreCredit = remainingStoreCredit;
+    enrichOrderEligibility(created);
+    return ResponseEntity.status(HttpStatus.CREATED).body(created);
+  }
+
+  @GetMapping("/api/customer/orders")
+  public List<OrderRecord> getCustomerOrders(Authentication auth) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    List<OrderRecord> orders = repo.getOrdersByCustomerId(customer.sub());
+    orders.forEach(this::enrichOrderEligibility);
+    return orders;
+  }
+
+  @GetMapping("/api/customer/rma")
+  public List<RmaRecord> getCustomerRmas(Authentication auth) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    List<RmaRecord> rmas = repo.getRmasByCustomerId(customer.sub());
+    for (RmaRecord r : rmas) {
+      r.fraudSignals = engine.buildExplainableFraudSignals(r);
+    }
+    return rmas;
+  }
+
+  @PostMapping("/api/customer/rma/simulate")
+  public Map<String, Object> simulateRma(Authentication auth, @RequestBody Map<String, Object> body) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    String orderId = String.valueOf(body.getOrDefault("orderId", "")).trim();
+    String orderItemId = String.valueOf(body.getOrDefault("orderItemId", "")).trim();
+    int quantity = Math.max(1, Integer.parseInt(String.valueOf(body.getOrDefault("quantity", 1))));
+    ReasonCode reasonCode = parseEnum(ReasonCode.class, body.get("reasonCode"), ReasonCode.CHANGED_MIND);
+    ResolutionType preferredRes = parseNullableEnum(ResolutionType.class, body.get("preferredResolution"));
+
+    OrderRecord order = repo.findOrderForCustomer(orderId, customer.sub());
+    if (order == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order not found for your account.");
+    }
+    OrderItemRecord item = order.orderItems.stream()
+        .filter(i -> i.id.equals(orderItemId))
+        .findFirst()
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order item not found."));
+
+    EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
+    FinancialBreakdown financials = engine.calculateFinancials(item.unitPrice, quantity, reasonCode, null, preferredRes);
+    int[] stats = repo.getCustomerReturnStats(customer.sub());
+    boolean velocityEscalation = stats[0] > 3 || stats[1] > 70;
+    boolean highValueEscalation = financials.grossAmount() > 35000;
+
+    return Map.of(
+        "eligible", elig.eligible(),
+        "eligibility", elig,
+        "financials", financials,
+        "predictedPath", !elig.eligible()
+            ? "BLOCKED_INELIGIBLE"
+            : (velocityEscalation || highValueEscalation) ? "PENDING_REVIEW" : "AI_AUTO_APPROVED",
+        "velocityBlocked", velocityEscalation,
+        "highValueEscalation", highValueEscalation
+    );
+  }
+
+  @PostMapping(value = "/api/customer/rma", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+  public ResponseEntity<RmaRecord> createRma(
+      Authentication auth,
+      @RequestParam("orderId") String orderId,
+      @RequestParam("orderItemId") String orderItemId,
+      @RequestParam(value = "quantity", defaultValue = "1") int rawQuantity,
+      @RequestParam("reasonCode") String rawReasonCode,
+      @RequestParam(value = "preferredResolution", required = false) String rawPreferredResolution,
+      @RequestParam(value = "exchangeVariant", required = false) String rawExchangeVariant,
+      @RequestParam(value = "customerNotes", defaultValue = "") String customerNotes,
+      @RequestParam(value = "proofImage", required = false) MultipartFile proofImage
+  ) throws IOException {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    int quantity = Math.max(1, rawQuantity);
+    ReasonCode reasonCode = parseEnum(ReasonCode.class, rawReasonCode, null);
+    if (reasonCode == null) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request", "Valid reasonCode is required.");
+    }
+    ResolutionType preferredResolution = parseNullableEnum(ResolutionType.class, rawPreferredResolution);
+    String exchangeVariant = rawExchangeVariant != null && !rawExchangeVariant.isBlank() ? rawExchangeVariant.trim() : null;
+
+    OrderRecord order = repo.findOrderForCustomer(orderId.trim(), customer.sub());
+    if (order == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order not found for your account.");
+    }
+    OrderItemRecord item = order.orderItems.stream()
+        .filter(i -> i.id.equals(orderItemId.trim()))
+        .findFirst()
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order item not found."));
+
+    EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
+    if (!elig.eligible()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Policy Eligibility Rejected", elig.reason());
+    }
+    if (quantity > elig.remainingQuantity()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request",
+          "Requested return quantity (" + quantity + ") exceeds remaining returnable quantity (" + elig.remainingQuantity() + ").");
+    }
+
+    byte[] imgBytes = (proofImage != null && !proofImage.isEmpty()) ? proofImage.getBytes() : null;
+    String imgMime = proofImage != null ? proofImage.getContentType() : null;
+    String proofImageUrl = imgBytes != null ? repo.saveProofImage(imgBytes, imgMime) : null;
+
+    int[] stats = repo.getCustomerReturnStats(customer.sub());
+    var triage = aiService.runMultimodalRmaTriage(new MultimodalTriageInput(
+        item.productName, item.sku, item.category, item.unitPrice, quantity,
+        reasonCode, customerNotes.trim(), stats[0], stats[1], imgBytes, imgMime
+    ));
+
+    boolean isRetention = preferredResolution == ResolutionType.STORE_CREDIT || preferredResolution == ResolutionType.REPLACEMENT;
+    FinancialBreakdown financials = engine.calculateFinancials(
+        item.unitPrice, quantity, reasonCode,
+        isRetention ? null : triage.suggestedRestockingFee(),
+        preferredResolution
+    );
+
+    boolean velocityEscalation = stats[0] > 3 || stats[1] > 70;
+    boolean qualifiesAutoApprove = !velocityEscalation
+        && (triage.aiRecommendedAction() == AiRecommendedAction.AUTO_APPROVE
+            || triage.aiRecommendedAction() == AiRecommendedAction.APPROVE_WITH_FEE)
+        && financials.grossAmount() <= 35000
+        && triage.fraudRiskScore() < 55;
+
+    RmaStatus nextStatus = qualifiesAutoApprove ? RmaStatus.AI_AUTO_APPROVED : RmaStatus.PENDING_REVIEW;
+    String[] codeAlloc = repo.allocateNextRmaCode();
+    String nowIso = Instant.now().toString();
+
+    RmaRecord rma = new RmaRecord();
+    rma.id = codeAlloc[1];
+    rma.rmaCode = codeAlloc[2];
+    rma.orderId = order.id;
+    rma.orderNumber = order.orderNumber;
+    rma.orderItemId = item.id;
+    rma.customerId = customer.sub();
+    rma.customerName = customer.fullName();
+    rma.customerEmail = customer.email();
+    rma.productId = item.productId;
+    rma.productName = item.productName;
+    rma.sku = item.sku;
+    rma.category = item.category;
+    rma.quantity = quantity;
+    rma.unitPrice = item.unitPrice;
+    rma.refundAmount = financials.refundAmount();
+    rma.restockingFee = financials.restockingFee();
+    rma.status = nextStatus;
+    rma.reasonCode = reasonCode;
+    rma.customerNotes = customerNotes.isBlank() ? "Customer submitted return via portal." : customerNotes.trim();
+    rma.proofImageUrl = proofImageUrl;
+    rma.referenceImageUrl = item.referenceImageUrl;
+    rma.variantName = item.variantName;
+    rma.exchangeVariant = financials.resolutionType() == ResolutionType.REPLACEMENT ? exchangeVariant : null;
+    rma.trackingNumber = "TRK-DLV-" + codeAlloc[0] + "91";
+    rma.aiRecommendedAction = triage.aiRecommendedAction();
+    rma.aiReasoningSummary = triage.aiReasoningSummary();
+    rma.visionDamageDetected = triage.visionDamageDetected();
+    rma.visionConfidenceScore = triage.visionConfidenceScore();
+    rma.visionFindings = triage.visionFindings();
+    rma.fraudRiskScore = triage.fraudRiskScore();
+    rma.fraudSignals = new ArrayList<>(triage.fraudSignals());
+    rma.citedPolicyClauses = new ArrayList<>(triage.citedPolicyClauses());
+    rma.resolutionType = financials.resolutionType();
+    rma.createdAt = nowIso;
+    rma.updatedAt = nowIso;
+
+    AuditLogEntry log1 = new AuditLogEntry();
+    log1.id = "al-" + UUID.randomUUID().toString().substring(0, 8);
+    log1.fromStatus = null;
+    log1.toStatus = RmaStatus.REQUESTED;
+    log1.actorType = ActorType.CUSTOMER;
+    log1.actorName = customer.fullName();
+    log1.remarks = "Submitted " + (financials.resolutionType() == ResolutionType.REPLACEMENT ? "exchange" : "return")
+        + " request (" + reasonCode + ") for qty " + quantity + ".";
+    log1.timestamp = nowIso;
+
+    AuditLogEntry log2 = new AuditLogEntry();
+    log2.id = "al-" + UUID.randomUUID().toString().substring(0, 8);
+    log2.fromStatus = RmaStatus.REQUESTED;
+    log2.toStatus = nextStatus;
+    log2.actorType = ActorType.SYSTEM_AI;
+    log2.actorName = "IntelliReturn Multimodal Triage (Gemini 2.5 Flash)";
+    log2.remarks = triage.aiRecommendedAction() + " — Vision confidence " + triage.visionConfidenceScore()
+        + "%, Fraud risk " + triage.fraudRiskScore() + "/100.";
+    log2.timestamp = nowIso;
+    rma.auditLogs = new ArrayList<>(List.of(log1, log2));
+
+    if (nextStatus == RmaStatus.AI_AUTO_APPROVED
+        && financials.resolutionType() == ResolutionType.STORE_CREDIT
+        && rma.refundAmount > 0
+        && !rma.storeCreditCredited) {
+      repo.adjustUserStoreCreditBalance(customer.sub(), rma.refundAmount);
+      rma.storeCreditCredited = true;
+    }
+
+    repo.incrementOrderItemReturned(item.id, quantity);
+    repo.createRma(rma);
+    repo.updateUserFraudRiskScore(customer.sub(), Math.round((stats[1] + triage.fraudRiskScore()) / 2.0f));
+
+    return ResponseEntity.status(HttpStatus.CREATED).body(rma);
+  }
+
+  @GetMapping("/api/customer/rma/{id}/slip")
+  public ResponseEntity<byte[]> downloadSlip(Authentication auth, @PathVariable String id) {
+    JwtPrincipal user = (JwtPrincipal) auth.getPrincipal();
+    RmaRecord rma = repo.findRmaByIdOrCode(id);
+    if (rma == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "RMA not found.");
+    }
+    if (user.role() == UserRole.CUSTOMER && !rma.customerId.equals(user.sub())) {
+      throw new ApiException(HttpStatus.FORBIDDEN, "Forbidden", "You cannot access another customer packing slip.");
+    }
+    byte[] pdf = pdfService.generateRmaPackingSlipPdf(rma);
+    return ResponseEntity.ok()
+        .contentType(MediaType.APPLICATION_PDF)
+        .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + rma.rmaCode + "-packing-slip.pdf\"")
+        .body(pdf);
+  }
+
+  @PostMapping("/api/customer/rma/{id}/ship")
+  public RmaRecord markShipped(
+      Authentication auth,
+      @PathVariable String id,
+      @RequestBody(required = false) Map<String, String> body
+  ) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    RmaRecord rma = repo.findRmaByIdOrCode(id);
+    if (rma == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "RMA not found.");
+    }
+    if (!rma.customerId.equals(customer.sub())) {
+      throw new ApiException(HttpStatus.FORBIDDEN, "Forbidden", "You cannot ship another customer RMA.");
+    }
+
+    engine.assertValidTransition(rma.status, RmaStatus.IN_TRANSIT,
+        "Only APPROVED or AI_AUTO_APPROVED RMAs can be marked as shipped (IN_TRANSIT).");
+
+    RmaStatus prev = rma.status;
+    String tracking = body != null ? body.getOrDefault("trackingNumber", "").trim() : "";
+    String carrier = body != null && !body.getOrDefault("carrierName", "").isBlank()
+        ? body.get("carrierName").trim()
+        : "Delhivery Express";
+    if (!tracking.isBlank()) rma.trackingNumber = tracking;
+    rma.status = RmaStatus.IN_TRANSIT;
+    rma.updatedAt = Instant.now().toString();
+
+    AuditLogEntry log = new AuditLogEntry();
+    log.id = "al-" + UUID.randomUUID().toString().substring(0, 8);
+    log.fromStatus = prev;
+    log.toStatus = RmaStatus.IN_TRANSIT;
+    log.actorType = ActorType.CUSTOMER;
+    log.actorName = customer.fullName();
+    log.remarks = "Customer handed package to " + carrier + " (Tracking: " + rma.trackingNumber + ").";
+    log.timestamp = rma.updatedAt;
+    rma.auditLogs.add(log);
+
+    repo.updateRmaAndAppendLogs(rma, List.of(log));
+    rma.fraudSignals = engine.buildExplainableFraudSignals(rma);
+    return rma;
+  }
+
+  @PostMapping("/api/customer/rma/{id}/carrier-webhook")
+  public RmaRecord simulateCarrierWebhook(Authentication auth, @PathVariable String id) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    RmaRecord rma = repo.findRmaByIdOrCode(id);
+    if (rma == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "RMA not found.");
+    }
+    if (!rma.customerId.equals(customer.sub())) {
+      throw new ApiException(HttpStatus.FORBIDDEN, "Forbidden", "You cannot simulate carrier events for another customer.");
+    }
+
+    RmaStatus prev = rma.status;
+    RmaStatus target;
+    String remarks;
+    if (prev == RmaStatus.AI_AUTO_APPROVED || prev == RmaStatus.APPROVED) {
+      target = RmaStatus.IN_TRANSIT;
+      remarks = "Carrier webhook: Pickup scanned by Delhivery Express (AWB: " + rma.trackingNumber + ").";
+    } else if (prev == RmaStatus.IN_TRANSIT) {
+      target = RmaStatus.RECEIVED;
+      remarks = "Carrier webhook: Parcel delivered to Whitefield Gate 4B Receiving Dock (AWB: " + rma.trackingNumber + ").";
+    } else {
+      throw new com.intellireturn.rma.domain.RmaExceptions.InvalidStateTransitionException(
+          prev, RmaStatus.IN_TRANSIT,
+          "Carrier webhook simulation applies to APPROVED, AI_AUTO_APPROVED, or IN_TRANSIT RMAs (current: " + prev + ")."
+      );
+    }
+
+    engine.assertValidTransition(prev, target, null);
+    rma.status = target;
+    rma.updatedAt = Instant.now().toString();
+
+    AuditLogEntry log = new AuditLogEntry();
+    log.id = "al-" + UUID.randomUUID().toString().substring(0, 8);
+    log.fromStatus = prev;
+    log.toStatus = target;
+    log.actorType = ActorType.SYSTEM_AI;
+    log.actorName = "Carrier Telemetry Webhook";
+    log.remarks = remarks;
+    log.timestamp = rma.updatedAt;
+    rma.auditLogs.add(log);
+
+    repo.updateRmaAndAppendLogs(rma, List.of(log));
+    rma.fraudSignals = engine.buildExplainableFraudSignals(rma);
+    return rma;
+  }
+
+  private void enrichOrderEligibility(OrderRecord order) {
+    for (OrderItemRecord item : order.orderItems) {
+      EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
+      item.eligibilityStatus = elig.badgeLabel();
+      item.eligibilityReason = elig.reason();
+      item.eligible = elig.eligible();
+      item.remainingQuantity = elig.remainingQuantity();
+      item.daysSinceDelivery = elig.daysSinceDelivery();
+    }
+  }
+
+  private static <E extends Enum<E>> E parseEnum(Class<E> cls, Object raw, E fallback) {
+    if (raw == null) return fallback;
+    try {
+      return Enum.valueOf(cls, String.valueOf(raw).trim().toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException ex) {
+      return fallback;
+    }
+  }
+
+  private static <E extends Enum<E>> E parseNullableEnum(Class<E> cls, Object raw) {
+    if (raw == null || String.valueOf(raw).isBlank()) return null;
+    try {
+      return Enum.valueOf(cls, String.valueOf(raw).trim().toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException ex) {
+      return null;
+    }
+  }
+}

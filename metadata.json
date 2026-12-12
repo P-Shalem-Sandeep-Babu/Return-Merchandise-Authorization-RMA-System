@@ -1,0 +1,6 @@
+{
+  "name": "IntelliReturn — Enterprise AI-Powered RMA System",
+  "description": "Enterprise Return Merchandise Authorization portal with multimodal AI triage, Policy RAG citations, human-in-the-loop review, and atomic warehouse inventory disposition.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

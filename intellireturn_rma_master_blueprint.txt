@@ -1,0 +1,306 @@
+================================================================================
+PROJECT BLUEPRINT & AI AGENT EXECUTION SPECIFICATION
+Project Name: IntelliReturn — Enterprise AI-Powered RMA (Return Merchandise Authorization) System
+Target Context: EY Java Full-Stack Development & AI Engineering Capstone
+================================================================================
+
+1. SYSTEM OVERVIEW & OBJECTIVE
+Build a production-grade, enterprise Return Merchandise Authorization (RMA) platform that automates end-to-end e-commerce returns using a strict finite state machine, Role-Based Access Control (RBAC), transactional inventory management, and Multimodal + RAG Agentic AI.
+
+The system serves three distinct user personas via dedicated web views:
+1. CUSTOMER: Submits return requests, uploads damage photos, tracks RMA status via live stepper, and downloads PDF/QR return packing slips.
+2. SUPPORT_AGENT / ADMIN: Reviews AI-triaged return queues, inspects AI policy citations and fraud risk scores, approves/rejects/adjusts refunds, and views executive return analytics.
+3. WAREHOUSE_OPS: Scans/searches RMA codes upon package arrival, completes physical condition checklists, and triggers atomic inventory restocking, refurbishment, or scrap write-offs.
+
+--------------------------------------------------------------------------------
+2. COMPLETE TECH STACK
+--------------------------------------------------------------------------------
+- Frontend: HTML5, CSS3 (Modern Responsive Grid/Flexbox, clean enterprise UI), Vanilla JavaScript (ES6+ Fetch API, modular state), Chart.js (Analytics), QRCode.js / jsPDF (or backend PDF generation).
+- Core Backend: Java 21, Spring Boot 4.2, Spring Security (Stateless JWT + RBAC), Spring Data JPA (Hibernate), Spring Validation.
+- AI Orchestration: Spring AI 2.1 (ChatClient, Structured Output Beans, Multimodal Media attachments, VectorStore RAG).
+- LLM & Vision Provider: Gemini 2.5 Flash (multimodal vision + fast structured JSON output) or OpenAI GPT-4o (configurable via application.yml).
+- Vector Store (RAG): PostgreSQL with pgvector (or SimpleVectorStore / ChromaDB for zero-friction local dev) storing return policy chunks.
+- Primary Relational Database: MySQL 8.0+ (or PostgreSQL 16+ if unifying relational + pgvector in one container). *Default to PostgreSQL 16 + pgvector for single-DB simplicity, or MySQL 8.0 + SimpleVectorStore.*
+- File & Document Handling: Local/S3-compatible storage for uploaded damage images, OpenPDF + ZXing for generating RMA packing slips with embedded QR codes.
+- DevOps & Testing: Docker & Docker Compose, Swagger / OpenAPI 3 (springdoc-openapi), JUnit 5 + Mockito.
+
+--------------------------------------------------------------------------------
+3. FINITE STATE MACHINE (RMA LIFECYCLE)
+--------------------------------------------------------------------------------
+Every RMA request MUST follow strict state transitions. Invalid transitions must throw an `InvalidStateTransitionException` (HTTP 409 Conflict).
+
+States (`RmaStatus` Enum):
+1. REQUESTED          -> Initial state when customer submits return. Triggers async/sync AI Triage.
+2. AI_AUTO_APPROVED   -> AI confidence >= 85%, fraud risk < 30, policy compliant, value <= $150. Generates RMA code & QR slip.
+3. PENDING_REVIEW     -> Flagged by AI (high value, low vision confidence, policy ambiguity, or high fraud score). Awaits Support Agent.
+4. APPROVED           -> Manually approved by Support Agent. Generates RMA code & QR slip.
+5. REJECTED           -> Terminal state. Rejected by Support Agent (or hard policy block).
+6. IN_TRANSIT         -> Customer marks item shipped / carrier webhook updates tracking.
+7. RECEIVED           -> Warehouse scans QR/RMA code at dock.
+8. INSPECTED          -> Warehouse logs condition grade (A, B, C) and disposition.
+9. RESOLVED           -> Terminal state. Refund/replacement issued AND inventory updated atomically.
+
+Allowed Transitions Map:
+- REQUESTED        -> [AI_AUTO_APPROVED, PENDING_REVIEW, REJECTED]
+- PENDING_REVIEW   -> [APPROVED, REJECTED]
+- AI_AUTO_APPROVED -> [IN_TRANSIT, RECEIVED]
+- APPROVED         -> [IN_TRANSIT, RECEIVED]
+- IN_TRANSIT       -> [RECEIVED]
+- RECEIVED         -> [INSPECTED]
+- INSPECTED        -> [RESOLVED]
+
+--------------------------------------------------------------------------------
+4. RELATIONAL DATABASE SCHEMA (SQL / JPA ENTITIES)
+--------------------------------------------------------------------------------
+Use optimistic locking (`@Version`) on `rma_requests` and `products` to prevent race conditions during concurrent approvals or stock updates.
+
+Table 1: `users`
+- id (BIGINT PK, AUTO_INCREMENT)
+- full_name (VARCHAR 100, NOT NULL)
+- email (VARCHAR 150, UNIQUE, NOT NULL)
+- password_hash (VARCHAR 255, NOT NULL)
+- role (ENUM: 'CUSTOMER', 'SUPPORT_AGENT', 'WAREHOUSE_OPS', 'ADMIN')
+- fraud_risk_score (INT DEFAULT 0) -- 0 to 100 rolling customer risk score
+- created_at (TIMESTAMP)
+
+Table 2: `products`
+- id (BIGINT PK, AUTO_INCREMENT)
+- sku (VARCHAR 50, UNIQUE, NOT NULL)
+- name (VARCHAR 200, NOT NULL)
+- category (VARCHAR 100, NOT NULL)
+- price (DECIMAL 10,2, NOT NULL)
+- sellable_stock (INT NOT NULL DEFAULT 0)
+- refurb_stock (INT NOT NULL DEFAULT 0)
+- scrap_count (INT NOT NULL DEFAULT 0)
+- return_window_days (INT NOT NULL DEFAULT 30)
+- is_returnable (BOOLEAN NOT NULL DEFAULT TRUE)
+- reference_image_url (VARCHAR 500)
+- version (BIGINT)
+
+Table 3: `orders`
+- id (BIGINT PK, AUTO_INCREMENT)
+- order_number (VARCHAR 50, UNIQUE, NOT NULL)
+- user_id (BIGINT FK -> users.id)
+- order_date (TIMESTAMP NOT NULL)
+- delivered_date (TIMESTAMP)
+- total_amount (DECIMAL 10,2)
+- status (ENUM: 'DELIVERED', 'PARTIALLY_RETURNED', 'RETURNED')
+
+Table 4: `order_items`
+- id (BIGINT PK, AUTO_INCREMENT)
+- order_id (BIGINT FK -> orders.id)
+- product_id (BIGINT FK -> products.id)
+- quantity_purchased (INT NOT NULL)
+- quantity_returned (INT NOT NULL DEFAULT 0)
+- unit_price (DECIMAL 10,2 NOT NULL)
+
+Table 5: `rma_requests`
+- id (BIGINT PK, AUTO_INCREMENT)
+- rma_code (VARCHAR 30, UNIQUE, NOT NULL) -- e.g., RMA-2026-84920
+- order_item_id (BIGINT FK -> order_items.id)
+- user_id (BIGINT FK -> users.id)
+- quantity (INT NOT NULL)
+- reason_code (ENUM: 'DAMAGED_IN_TRANSIT', 'DEFECTIVE', 'WRONG_ITEM', 'NOT_AS_DESCRIBED', 'CHANGED_MIND')
+- customer_notes (TEXT)
+- proof_image_url (VARCHAR 500)
+- tracking_number (VARCHAR 100)
+- status (VARCHAR 30, NOT NULL)
+- resolution_type (ENUM: 'FULL_REFUND', 'PARTIAL_REFUND', 'REPLACEMENT', 'STORE_CREDIT')
+- refund_amount (DECIMAL 10,2)
+- restocking_fee (DECIMAL 10,2 DEFAULT 0.00)
+- version (BIGINT)
+- created_at (TIMESTAMP)
+- updated_at (TIMESTAMP)
+
+Table 6: `rma_ai_assessments`
+- id (BIGINT PK, AUTO_INCREMENT)
+- rma_id (BIGINT UNIQUE FK -> rma_requests.id)
+- vision_damage_detected (BOOLEAN)
+- vision_confidence_score (DOUBLE) -- 0.0 to 1.0
+- vision_findings (TEXT)
+- fraud_risk_score (INT) -- 0 to 100
+- policy_compliant (BOOLEAN)
+- cited_policy_clauses (TEXT) -- JSON array of matched RAG policy snippets
+- recommended_action (ENUM: 'AUTO_APPROVE', 'APPROVE_WITH_FEE', 'ESCALATE_HUMAN', 'REJECT')
+- recommended_restocking_fee_pct (INT DEFAULT 0)
+- ai_reasoning_summary (TEXT)
+- evaluated_at (TIMESTAMP)
+
+Table 7: `rma_inspections`
+- id (BIGINT PK, AUTO_INCREMENT)
+- rma_id (BIGINT UNIQUE FK -> rma_requests.id)
+- inspector_id (BIGINT FK -> users.id)
+- condition_grade (ENUM: 'GRADE_A_NEW', 'GRADE_B_OPEN_BOX', 'GRADE_C_DEFECTIVE', 'GRADE_F_FRAUD_WRONG_ITEM')
+- serial_number_verified (BOOLEAN)
+- disposition (ENUM: 'RESTOCK_SELLABLE', 'MOVE_TO_REFURB', 'SCRAP_WRITE_OFF', 'REJECT_RETURN_TO_SENDER')
+- inspector_notes (TEXT)
+- ai_suggested_disposition (VARCHAR 100)
+- inspected_at (TIMESTAMP)
+
+Table 8: `rma_audit_logs`
+- id (BIGINT PK, AUTO_INCREMENT)
+- rma_id (BIGINT FK -> rma_requests.id)
+- from_status (VARCHAR 30)
+- to_status (VARCHAR 30, NOT NULL)
+- actor_id (BIGINT) -- NULL if SYSTEM_AI
+- actor_type (ENUM: 'CUSTOMER', 'SYSTEM_AI', 'SUPPORT_AGENT', 'WAREHOUSE_OPS')
+- remarks (TEXT)
+- created_at (TIMESTAMP)
+
+--------------------------------------------------------------------------------
+5. AGENTIC & MULTIMODAL AI SPECIFICATIONS (SPRING AI 2.1)
+--------------------------------------------------------------------------------
+Implement three distinct AI workflows using Spring AI's `ChatClient` and structured output mapping (`BeanOutputConverter` / `.entity(...)`):
+
+Workflow 1: Return Policy RAG Ingestion (Startup Runner)
+- Load `src/main/resources/policies/return_policy.md` into the VectorStore on startup.
+- Include realistic policy rules:
+  * Standard 30-day return window from `delivered_date`.
+  * Electronics have a 15-day window; opened non-defective electronics incur a 15% restocking fee.
+  * Hygiene/Personal Care items (`is_returnable = false`) cannot be returned once opened.
+  * Damaged/Defective items qualify for 100% refund + prepaid shipping if photo proof matches defect.
+  * Customers with >3 returns in 30 days or `fraud_risk_score > 70` require mandatory human escalation.
+
+Workflow 2: Multimodal Triage & Auto-Adjudication Agent (`RmaAiTriageService`)
+- Triggered immediately upon RMA creation.
+- Inputs sent to Multimodal LLM:
+  1. Customer's uploaded `proof_image` (as Spring AI `Media` attachment).
+  2. Product name, category, price, and return reason.
+  3. Customer's historical return count and `fraud_risk_score`.
+  4. Top-3 retrieved policy chunks from `VectorStore` based on product category + reason.
+- Structured Output DTO (`AiTriageDecision`):
+  ```java
+  public record AiTriageDecision(
+      boolean visionDamageDetected,
+      double visionConfidenceScore,
+      String visionFindings,
+      int fraudRiskScore,
+      boolean policyCompliant,
+      List<String> citedPolicyClauses,
+      String recommendedAction, // AUTO_APPROVE, APPROVE_WITH_FEE, ESCALATE_HUMAN, REJECT
+      int recommendedRestockingFeePct,
+      String aiReasoningSummary
+  ) {}
+  ```
+- Decision Rule Engine:
+  * If `recommendedAction == AUTO_APPROVE` AND `visionConfidenceScore >= 0.85` AND `fraudRiskScore < 30` AND `orderItem.total <= 150.00`:
+    Transition RMA directly to `AI_AUTO_APPROVED`, calculate full refund, log audit entry as `SYSTEM_AI`.
+  * Otherwise:
+    Transition RMA to `PENDING_REVIEW` and attach `AiTriageDecision` for the Support Agent.
+
+Workflow 3: Warehouse Inspection Co-Pilot (`WarehouseAiCopilotService`)
+- Endpoint: `POST /api/warehouse/rma/{id}/ai-assist`
+- Input: Raw inspector notes (e.g., "Box crushed, inner seal intact, powers on fine") + optional unboxing image.
+- Output: Suggests `conditionGrade`, `disposition`, and generates a clean 2-sentence supplier/vendor claim summary.
+
+--------------------------------------------------------------------------------
+6. REST API ENDPOINTS SPECIFICATION
+--------------------------------------------------------------------------------
+Auth & Users:
+- POST /api/auth/register          -> Register user (demo helper)
+- POST /api/auth/login             -> Returns JWT token + user role + userId
+
+Customer Portal:
+- GET  /api/customer/orders        -> List orders & items with return eligibility flags
+- POST /api/customer/rma           -> Multipart form (JSON payload + image file) to create RMA + run AI Triage
+- GET  /api/customer/rma           -> List customer's RMAs with status & AI summary
+- GET  /api/customer/rma/{id}/slip -> Download PDF packing slip with QR code
+
+Support Agent / Admin Portal:
+- GET  /api/admin/rma/queue        -> Filterable RMA list (PENDING_REVIEW, AI_AUTO_APPROVED, ALL) with AI risk scores
+- GET  /api/admin/rma/{id}         -> Full RMA detail: order info, image, AI assessment, audit trail
+- POST /api/admin/rma/{id}/decide  -> Approve/Reject/Adjust refund & restocking fee (transactional)
+- GET  /api/admin/analytics        -> Return metrics: total RMAs, AI auto-approval rate, refund volume, returns by reason
+
+Warehouse Portal:
+- GET  /api/warehouse/rma/{code}   -> Lookup RMA by `rma_code` (QR scan target)
+- POST /api/warehouse/rma/{id}/receive -> Mark package as RECEIVED
+- POST /api/warehouse/rma/{id}/inspect -> Submit inspection grade & disposition -> Atomically updates `products` inventory (`sellable_stock` / `refurb_stock` / `scrap_count`) and transitions RMA to `RESOLVED` (triggers simulated refund).
+
+--------------------------------------------------------------------------------
+7. BACKEND FOLDER STRUCTURE (STANDARD MAVEN / SPRING BOOT)
+--------------------------------------------------------------------------------
+src/main/java/com/ey/intellireturn/
+├── IntelliReturnApplication.java
+├── config/
+│   ├── SecurityConfig.java          (JWT filter, CORS, RBAC annotations)
+│   ├── AiConfig.java                (ChatClient, VectorStore, Policy Loader)
+│   └── OpenApiConfig.java           (Swagger UI setup)
+├── security/
+│   ├── JwtUtil.java
+│   └── JwtAuthenticationFilter.java
+├── domain/
+│   ├── enums/                       (Role, RmaStatus, ReasonCode, ConditionGrade, Disposition, etc.)
+│   ├── entity/                      (User, Product, Order, OrderItem, RmaRequest, RmaAiAssessment, RmaInspection, RmaAuditLog)
+│   └── repository/                  (Spring Data JPA Repositories)
+├── dto/
+│   ├── request/                     (LoginRequest, CreateRmaRequest, AdminDecisionRequest, InspectionRequest)
+│   └── response/                    (AuthResponse, RmaDetailResponse, AiTriageDecision, AnalyticsResponse)
+├── exception/
+│   ├── GlobalExceptionHandler.java
+│   └── InvalidStateTransitionException.java
+├── service/
+│   ├── RmaStateMachineService.java  (Enforces valid transitions + writes RmaAuditLog)
+│   ├── RmaService.java              (Customer creation, Admin decisions, transactional inventory/refunds)
+│   ├── RmaAiTriageService.java      (Multimodal vision + RAG policy engine)
+│   ├── WarehouseAiCopilotService.java
+│   ├── PdfQrGeneratorService.java   (Generates PDF slip + ZXing QR code)
+│   └── AnalyticsService.java
+├── controller/
+│   ├── AuthController.java
+│   ├── CustomerRmaController.java
+│   ├── AdminRmaController.java
+│   └── WarehouseRmaController.java
+└── util/
+    └── DataSeeder.java              (Seeds demo users, products, delivered orders, and sample RMAs)
+
+src/main/resources/
+├── application.yml
+├── policies/return_policy.md
+└── static/                          (Frontend SPA: index.html, css/styles.css, js/app.js, js/api.js, js/charts.js)
+
+--------------------------------------------------------------------------------
+8. FRONTEND UI / UX REQUIREMENTS (`src/main/resources/static/`)
+--------------------------------------------------------------------------------
+Build a clean, modern, single-page web interface served directly by Spring Boot (zero build-step friction, runs immediately on `localhost:8080`) with role-switcher/login pills for seamless live demoing:
+1. Quick-Login Demo Bar at top: One-click login buttons for seeded demo accounts (`Customer: Rahul`, `Support Agent: Priya`, `Warehouse: Vikram`) alongside standard email/password login.
+2. Customer View:
+   - "My Orders" cards showing item eligibility badges (Eligible vs. Window Expired vs. Non-Returnable).
+   - "Request Return" modal with reason dropdown, notes, and drag-and-drop image upload with live preview.
+   - "My Returns" list with a visual 5-step progress bar (`Requested -> Approved -> In Transit -> Inspected -> Resolved`), AI decision badge, and "Download QR Slip" button.
+3. Support Agent View:
+   - KPI summary cards (Pending Review, AI Auto-Approved %, Total Refunded, High-Risk Alerts).
+   - Queue table with color-coded Fraud Risk badges (Green <30, Amber 30-69, Red 70+).
+   - Slide-over / Modal Inspection Drawer showing uploaded damage photo side-by-side with AI Vision findings, cited policy clauses, and Approve/Reject/Fee override controls.
+   - Chart.js bar/doughnut charts for Return Reasons and AI Triage Breakdown.
+4. Warehouse View:
+   - Large barcode/RMA-code lookup bar (with quick-click buttons for active inbound RMAs).
+   - Inspection workstation form: Condition Grade selector, Serial Number checkbox, "Ask AI Co-Pilot" button, Disposition selector, and "Complete Inspection & Update Stock" button showing real-time stock level changes.
+
+--------------------------------------------------------------------------------
+9. INSTRUCTIONS FOR AI CODING AGENT (ANTIGRAVITY EXECUTION PLAN)
+--------------------------------------------------------------------------------
+Execute this project in sequential, verifiable milestones. Do not skip error handling, validation, or seed data.
+
+Step 1: Project Scaffolding & Configuration
+- Generate `pom.xml` with Spring Boot 3.4+/4.2, Spring Security, Spring Data JPA, PostgreSQL/H2 (configure H2 in-memory fallback profile `dev` so the app boots with zero external DB setup if Docker isn't running, plus `docker-compose.yml` for PostgreSQL+pgvector), Spring AI (with graceful mock/fallback mode if `OPENAI_API_KEY` / `GEMINI_API_KEY` is absent so demos never crash), OpenPDF, ZXing, and Lombok.
+- Create `application.yml` with profiles (`dev` and `prod`).
+
+Step 2: Domain Model, State Machine & Seed Data
+- Implement all 8 JPA entities, enums, repositories, and `RmaStateMachineService`.
+- Implement `DataSeeder.java` to populate 3 users (Customer, Support Agent, Warehouse Ops), 6 diverse products (electronics, apparel, non-returnable skincare), 4 delivered orders, and 2 pre-existing RMAs in different states (`PENDING_REVIEW` and `APPROVED`).
+
+Step 3: AI Services (RAG + Multimodal Vision + Fallback)
+- Write `src/main/resources/policies/return_policy.md`.
+- Implement `RmaAiTriageService` and `WarehouseAiCopilotService` using Spring AI `ChatClient` and `VectorStore`. Include a deterministic smart fallback analyzer when no external API key is configured so offline testing works seamlessly.
+
+Step 4: REST Controllers, Security & PDF/QR Generation
+- Implement JWT authentication, role-secured endpoints across Customer, Admin, and Warehouse controllers, image upload handling (`/uploads/**`), and `PdfQrGeneratorService`.
+
+Step 5: Frontend Portals & Analytics
+- Build `index.html`, `styles.css`, and modular JS files in `src/main/resources/static/` covering all three role dashboards, interactive modals, PDF slip downloads, and Chart.js visualizations.
+
+Step 6: Verification & Testing
+- Write JUnit 5 tests for `RmaStateMachineService` (valid and invalid transitions) and inventory restocking calculations.
+- Verify the application compiles (`mvn clean test`) and boots cleanly on port 8080.
+================================================================================

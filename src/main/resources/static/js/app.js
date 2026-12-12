@@ -1,0 +1,3800 @@
+/**
+ * IntelliReturn Enterprise RMA Single-Page Application
+ * State management, RBAC workspace routing, sidebar navigation, interactive modals,
+ * slide-over inspection drawer, and toast notifications.
+ */
+(function (window, document) {
+  'use strict';
+
+  const Api = window.IntelliApi;
+  const Charts = window.IntelliCharts;
+
+  const state = {
+    user: null,
+    workspaces: [],
+    workspaceSwitchEnabled: false,
+    aiEngine: null,
+    // Customer & Storefront
+    shopProducts: [],
+    shopSearch: '',
+    shopCategory: 'ALL',
+    shopSort: 'featured',
+    heroSlide: 0,
+    selectedVariants: {},
+    cart: {},
+    walletBalance: 0,
+    applyStoreCredit: true,
+    pendingOrderItems: null,
+    customerOrders: [],
+    customerRmas: [],
+    customerTab: 'shop', // 'shop' | 'all' | 'orders' | 'returns'
+    selectedPhotoFile: null,
+    // Admin
+    adminAnalytics: null,
+    adminQueue: [],
+    adminFilter: 'ALL',
+    adminSearch: '',
+    adminSortKey: 'created',
+    adminSortDir: 'desc',
+    adminCompact: false,
+    adminSelectedIndex: -1,
+    activeDrawerRma: null,
+    // Warehouse
+    warehouseInbound: [],
+    warehouseScanned: null,
+    warehouseInventory: null,
+    warehouseAiSuggestion: null,
+    warehouseUnboxingUrl: null,
+    warehouseLastConfirm: null,
+    // Overlays
+    cmdkItems: [],
+    cmdkActiveIndex: 0,
+    lightboxZoomed: false,
+  };
+
+  // ============================================================================
+  // Escaping, Formatters & Resilient Image Fallback
+  // ============================================================================
+
+  function esc(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeImageUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (
+      trimmed.startsWith('/') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('blob:')
+    ) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  function createFallbackSvgDataUri(title) {
+    const label = String(title || 'No photo').slice(0, 22).replace(/[<>&"]/g, '');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240"><rect width="320" height="240" fill="#F3F4F6"/><rect x="136" y="76" width="48" height="40" rx="6" fill="#E5E7EB" stroke="#9CA3AF" stroke-width="1.5"/><path d="M146 106l10-12 8 8 6-6 6 10" fill="none" stroke="#6B7280" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="151" cy="89" r="3" fill="#6B7280"/><text x="160" y="146" text-anchor="middle" fill="#6B7280" font-family="sans-serif" font-size="11" font-weight="500">${label}</text></svg>`;
+    return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+  }
+
+  function renderResilientImg(url, alt, fallbackTitle) {
+    const fallback = createFallbackSvgDataUri(fallbackTitle || alt);
+    const validSrc = safeImageUrl(url) || fallback;
+    return `<img src="${esc(validSrc)}" alt="${esc(alt)}" referrerpolicy="no-referrer" data-fallback="${esc(fallback)}" onerror="this.onerror=null;this.src=this.dataset.fallback;" />`;
+  }
+
+  function formatMoney(amount) {
+    const num = Number(amount || 0);
+    return `₹${num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  }
+
+  function formatDateTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return esc(iso);
+    return d.toLocaleString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    });
+  }
+
+  function formatDateOnly(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return esc(iso);
+    return d.toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    });
+  }
+
+  function formatPendingAge(rma) {
+    if (!rma || !['PENDING_REVIEW', 'REQUESTED'].includes(rma.status)) return '';
+    const createdMs = new Date(rma.createdAt).getTime();
+    if (Number.isNaN(createdMs)) return '';
+    const diffHrs = Math.max(1, Math.round((Date.now() - createdMs) / 3600000));
+    if (diffHrs < 24) return `Waiting ${diffHrs}h`;
+    const days = Math.floor(diffHrs / 24);
+    const remHrs = diffHrs % 24;
+    return remHrs > 0 ? `Waiting ${days}d ${remHrs}h` : `Waiting ${days}d`;
+  }
+
+  function getGstBreakdown(amount) {
+    const gross = Number(amount || 0);
+    const base = gross / 1.18;
+    const gst = gross - base;
+    return { base, gst };
+  }
+
+  function renderCopyBtn(value, label) {
+    if (!value || value === 'N/A') return '';
+    return `<button type="button" class="copy-btn" data-copy="${esc(value)}" title="Copy ${esc(label || value)}" aria-label="Copy ${esc(label || value)}">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+    </button>`;
+  }
+
+  function statusTone(status) {
+    switch (status) {
+      case 'AI_AUTO_APPROVED':
+      case 'APPROVED':
+      case 'RESOLVED':
+        return 'tone-emerald';
+      case 'PENDING_REVIEW':
+      case 'REQUESTED':
+        return 'tone-amber';
+      case 'REJECTED':
+        return 'tone-crimson';
+      case 'IN_TRANSIT':
+      case 'RECEIVED':
+      case 'INSPECTED':
+        return 'tone-blue';
+      default:
+        return 'tone-slate';
+    }
+  }
+
+  function humanStatus(status) {
+    switch (status) {
+      case 'AI_AUTO_APPROVED': return 'AI Auto-Approved';
+      case 'PENDING_REVIEW': return 'Pending Review';
+      case 'IN_TRANSIT': return 'In Transit';
+      case 'APPROVED': return 'Approved';
+      case 'REJECTED': return 'Rejected';
+      case 'RECEIVED': return 'Received';
+      case 'INSPECTED': return 'Inspected';
+      case 'RESOLVED': return 'Resolved';
+      case 'REQUESTED': return 'Requested';
+      default: return String(status || '').replace(/_/g, ' ');
+    }
+  }
+
+  function humanReason(code) {
+    switch (code) {
+      case 'DAMAGED_IN_TRANSIT': return 'Damaged in transit';
+      case 'DEFECTIVE': return 'Defective';
+      case 'WRONG_ITEM': return 'Wrong item';
+      case 'NOT_AS_DESCRIBED': return 'Not as described';
+      case 'CHANGED_MIND': return 'Changed mind';
+      default: return String(code || '').replace(/_/g, ' ');
+    }
+  }
+
+  function renderStatusInline(status) {
+    return `<span class="status-inline ${statusTone(status)}"><span class="status-dot" aria-hidden="true"></span>${esc(humanStatus(status))}</span>`;
+  }
+
+  function renderFraudScore(score) {
+    const num = Math.round(Number(score || 0));
+    if (num >= 70) {
+      return `<span class="status-inline tone-crimson"><span class="mono">${num}</span> · High</span>`;
+    }
+    if (num >= 30) {
+      return `<span class="status-inline tone-amber"><span class="mono">${num}</span> · Medium</span>`;
+    }
+    return `<span class="status-inline tone-emerald"><span class="mono">${num}</span> · Low</span>`;
+  }
+
+  function renderRecommendedAction(action) {
+    switch (action) {
+      case 'AUTO_APPROVE':
+        return '<span class="code-label tone-emerald">AUTO_APPROVE</span>';
+      case 'APPROVE_WITH_FEE':
+        return '<span class="code-label tone-blue">APPROVE_WITH_FEE</span>';
+      case 'ESCALATE_HUMAN':
+        return '<span class="code-label tone-amber">ESCALATE_HUMAN</span>';
+      case 'REJECT':
+        return '<span class="code-label tone-crimson">REJECT</span>';
+      default:
+        return `<span class="code-label">${esc(action)}</span>`;
+    }
+  }
+
+  // ============================================================================
+  // Toast Notifications
+  // ============================================================================
+
+  function showToast(message, variant = 'info') {
+    const stack = document.getElementById('toast-stack');
+    if (!stack) return;
+
+    const toast = document.createElement('div');
+    toast.className = `toast toast-${variant}`;
+    toast.innerHTML = `
+      <span>${esc(message)}</span>
+      <button type="button" class="toast-close" aria-label="Dismiss notification">&times;</button>
+    `;
+    const dismiss = () => {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    };
+    toast.querySelector('.toast-close').addEventListener('click', dismiss);
+    stack.appendChild(toast);
+    window.setTimeout(dismiss, variant === 'error' ? 6500 : 4000);
+  }
+
+  // ============================================================================
+  // Shell, Sidebar & Mobile Drawer Controls
+  // ============================================================================
+
+  function openMobileSidebar() {
+    document.getElementById('app-sidebar').classList.add('open');
+    document.getElementById('sidebar-scrim').hidden = false;
+  }
+
+  function closeMobileSidebar() {
+    document.getElementById('app-sidebar').classList.remove('open');
+    document.getElementById('sidebar-scrim').hidden = true;
+  }
+
+  function renderAiEngineBadge() {
+    const info = state.aiEngine;
+    if (!info) return '';
+    const isGemini = info.mode === 'GEMINI_VISION';
+    const cls = isGemini ? 'ai-status-pill is-gemini' : 'ai-status-pill is-offline';
+    const titleAttr = info.lastError ? ` title="${esc(info.lastError)}"` : '';
+    return `<span class="${cls}"${titleAttr}><span class="status-dot" aria-hidden="true"></span>${esc(info.label || info.model)}</span>`;
+  }
+
+  function renderFraudSignalsHtml(signals) {
+    if (!Array.isArray(signals) || signals.length === 0) return '';
+    return `
+      <div class="fraud-signals-list">
+        ${signals.map((sig) => `<span class="fraud-signal-chip">${esc(sig)}</span>`).join('')}
+      </div>
+    `;
+  }
+
+  function getCartEntries() {
+    const products = state.shopProducts || [];
+    const entries = [];
+    for (const [key, qty] of Object.entries(state.cart || {})) {
+      if (!qty || qty <= 0) continue;
+      const [productId, variantId] = key.split('::');
+      const prod = products.find((p) => p.id === productId);
+      if (!prod) continue;
+      const variants = Array.isArray(prod.variants) ? prod.variants : [];
+      const variant = (variantId && variants.find((v) => v.id === variantId)) || variants[0] || null;
+      const unitPrice = variant ? Number(variant.price) : Number(prod.price);
+      const imageUrl =
+        (variant && Array.isArray(variant.images) && variant.images[0]) || prod.referenceImageUrl;
+      entries.push({ key, prod, variant, unitPrice, qty, imageUrl });
+    }
+    return entries;
+  }
+
+  function openCartDrawer() {
+    const backdrop = document.getElementById('cart-drawer-backdrop');
+    if (!backdrop) return;
+    backdrop.hidden = false;
+    renderCartDrawer();
+  }
+
+  function closeCartDrawer() {
+    const backdrop = document.getElementById('cart-drawer-backdrop');
+    if (backdrop) backdrop.hidden = true;
+  }
+
+  function renderCartDrawer() {
+    const body = document.getElementById('cart-drawer-body');
+    const meta = document.getElementById('cart-drawer-meta');
+    if (!body) return;
+
+    const entries = getCartEntries();
+    const totalItems = entries.reduce((s, e) => s + e.qty, 0);
+    const subtotal = entries.reduce((s, e) => s + e.unitPrice * e.qty, 0);
+    const isCustomer = state.user && state.user.role === 'CUSTOMER';
+    const wallet = isCustomer ? Number(state.walletBalance || 0) : 0;
+    const creditApplied =
+      isCustomer && state.applyStoreCredit && wallet > 0 ? Math.min(wallet, subtotal) : 0;
+    const netPayable = Math.max(0, subtotal - creditApplied);
+
+    if (meta) {
+      meta.textContent = `${totalItems} item${totalItems === 1 ? '' : 's'} in cart`;
+    }
+
+    if (entries.length === 0) {
+      body.innerHTML = `
+        <div class="empty-state" style="margin-top:20px;">
+          <h3>Your cart is empty</h3>
+          <p>Add smartphones, laptops, or desk essentials from the storefront.</p>
+          <button type="button" class="btn btn-primary btn-sm" id="cart-browse-btn" style="margin-top:10px;">Browse Catalog</button>
+        </div>
+      `;
+      document.getElementById('cart-browse-btn')?.addEventListener('click', closeCartDrawer);
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="cart-drawer-items">
+        ${entries
+          .map(
+            (e) => `
+          <div class="cart-item-row">
+            <div class="cart-item-thumb">${renderResilientImg(e.imageUrl, e.prod.name, e.prod.sku)}</div>
+            <div class="cart-item-info">
+              <div class="cart-item-title">${esc(e.prod.name)}</div>
+              ${e.variant ? `<div class="cart-item-var">${esc(e.variant.name)} · ${esc(e.variant.storage)}</div>` : ''}
+              <div class="cart-item-price mono">${formatWholeMoney(e.unitPrice)} × ${e.qty} = <strong>${formatWholeMoney(e.unitPrice * e.qty)}</strong></div>
+              <div class="cart-qty-ctrl">
+                <button type="button" class="cart-qty-btn" data-cart-dec="${esc(e.key)}" aria-label="Decrease quantity">−</button>
+                <span class="mono" style="min-width:20px;text-align:center;">${e.qty}</span>
+                <button type="button" class="cart-qty-btn" data-cart-inc="${esc(e.key)}" aria-label="Increase quantity">+</button>
+                <button type="button" class="link-btn" data-cart-rm="${esc(e.key)}" style="margin-left:auto;color:#B91C1C;">Remove</button>
+              </div>
+            </div>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+
+      ${
+        isCustomer && wallet > 0
+          ? `
+        <label class="cart-wallet-box">
+          <input type="checkbox" id="cart-toggle-wallet" ${state.applyStoreCredit ? 'checked' : ''} />
+          <div>
+            <strong>Apply Store Credit Wallet (${formatMoney(wallet)})</strong>
+            <div class="section-caption">Saves ${formatMoney(creditApplied)} on this order</div>
+          </div>
+        </label>
+      `
+          : isCustomer
+            ? `<div class="callout-subtle" style="margin-top:12px;">Store Credit Wallet: <strong>₹0.00</strong> (Choose Store Credit on returns for +10% bonus!)</div>`
+            : `<div class="callout-subtle" style="margin-top:12px;">Sign in with your <code class="mono">@gmail.com</code> account to checkout and apply Store Credit.</div>`
+      }
+
+      <div class="cart-summary-box">
+        <div class="cart-sum-row"><span>Items Subtotal</span><span class="mono">${formatWholeMoney(subtotal)}</span></div>
+        ${
+          creditApplied > 0
+            ? `<div class="cart-sum-row is-credit"><span>Store Credit Applied</span><span class="mono">−${formatMoney(creditApplied)}</span></div>`
+            : ''
+        }
+        <div class="cart-sum-row is-total"><span>Total Payable</span><span class="mono">${formatMoney(netPayable)}</span></div>
+      </div>
+
+      <div style="display:flex;gap:10px;margin-top:14px;">
+        <button type="button" class="btn btn-secondary" id="cart-clear-all" style="flex:0 0 auto;">Clear</button>
+        <button type="button" class="btn-ecom-buy" id="cart-place-order" style="flex:1;">Place Order (${formatMoney(netPayable)})</button>
+      </div>
+    `;
+
+    body.querySelectorAll('[data-cart-dec]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const k = b.dataset.cartDec;
+        const cur = Number(state.cart[k] || 0);
+        if (cur <= 1) delete state.cart[k];
+        else state.cart[k] = cur - 1;
+        renderStoreNavbar();
+        renderCartDrawer();
+        if (!state.user || state.customerTab === 'shop') renderShopHome(document.getElementById('portal-root'));
+      });
+    });
+
+    body.querySelectorAll('[data-cart-inc]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const k = b.dataset.cartInc;
+        state.cart[k] = Number(state.cart[k] || 0) + 1;
+        renderStoreNavbar();
+        renderCartDrawer();
+        if (!state.user || state.customerTab === 'shop') renderShopHome(document.getElementById('portal-root'));
+      });
+    });
+
+    body.querySelectorAll('[data-cart-rm]').forEach((b) => {
+      b.addEventListener('click', () => {
+        delete state.cart[b.dataset.cartRm];
+        renderStoreNavbar();
+        renderCartDrawer();
+        if (!state.user || state.customerTab === 'shop') renderShopHome(document.getElementById('portal-root'));
+      });
+    });
+
+    document.getElementById('cart-toggle-wallet')?.addEventListener('change', (ev) => {
+      state.applyStoreCredit = Boolean(ev.target.checked);
+      renderCartDrawer();
+    });
+
+    document.getElementById('cart-clear-all')?.addEventListener('click', () => {
+      state.cart = {};
+      renderStoreNavbar();
+      renderCartDrawer();
+      if (!state.user || state.customerTab === 'shop') renderShopHome(document.getElementById('portal-root'));
+    });
+
+    document.getElementById('cart-place-order')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Placing Order...';
+      const items = entries.map((e) => ({
+        productId: e.prod.id,
+        variantId: e.variant ? e.variant.id : undefined,
+        quantity: e.qty,
+      }));
+      closeCartDrawer();
+      await checkoutCartItems(items, Boolean(state.applyStoreCredit));
+    });
+  }
+
+  function renderStoreNavbar() {
+    const navBar = document.getElementById('store-navbar');
+    if (!navBar) return;
+
+    const products = state.shopProducts || [];
+    const rawCats = Array.from(new Set(products.map((p) => p.category)));
+    const categoryOrder = ['Smartphones', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
+    rawCats.sort((a, b) => {
+      const ia = categoryOrder.indexOf(a);
+      const ib = categoryOrder.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    const categories = ['ALL', ...rawCats];
+
+    const cartCount = Object.values(state.cart || {}).reduce((s, q) => s + Number(q || 0), 0);
+    const isCustomer = state.user && state.user.role === 'CUSTOMER';
+
+    navBar.innerHTML = `
+      <div class="store-nav-main">
+        <div class="store-nav-inner">
+          <a href="#top" class="store-brand" id="store-brand-home">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <rect width="24" height="24" rx="6" fill="#FACC15"/>
+                <path d="M7.5 12.2L10.6 15.2L16.8 8.8" stroke="#111827" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="store-brand-text">IntelliReturn<span class="store-brand-tld">.in</span></span>
+          </a>
+
+          <div class="store-deliver">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+            <div>
+              <span class="store-deliver-top">Deliver to</span>
+              <strong class="store-deliver-loc">Bengaluru 560066</strong>
+            </div>
+          </div>
+
+          <div class="store-search-box">
+            <select id="store-nav-cat-select" class="store-search-select" aria-label="Search category">
+              ${categories
+                .map(
+                  (c) =>
+                    `<option value="${esc(c)}" ${state.shopCategory === c ? 'selected' : ''}>${esc(c === 'ALL' ? 'All' : c)}</option>`
+                )
+                .join('')}
+            </select>
+            <input
+              type="search"
+              id="store-nav-search"
+              class="store-search-input"
+              placeholder="Search for MacBook Pro, iPhone 16, Galaxy Z Fold8, OnePlus 15R..."
+              value="${esc(state.shopSearch)}"
+              aria-label="Search IntelliReturn store"
+            />
+            <button type="button" class="store-search-btn" id="store-nav-search-btn" aria-label="Search">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </button>
+          </div>
+
+          <div class="store-nav-right">
+            ${
+              isCustomer
+                ? `
+              <button type="button" class="store-nav-link" id="store-btn-account">
+                <span class="store-nav-kicker">Hello, ${esc(state.user.fullName.split(' ')[0])}</span>
+                <strong class="store-nav-strong">Account · Sign out</strong>
+              </button>
+              <button type="button" class="store-nav-link ${state.customerTab === 'orders' ? 'is-active' : ''}" id="store-btn-orders">
+                <span class="store-nav-kicker">Delivered</span>
+                <strong class="store-nav-strong">Orders (${state.customerOrders.length})</strong>
+              </button>
+              <button type="button" class="store-nav-link ${state.customerTab === 'returns' ? 'is-active' : ''}" id="store-btn-returns">
+                <span class="store-nav-kicker">AI Tracker</span>
+                <strong class="store-nav-strong">Returns (${state.customerRmas.length})</strong>
+              </button>
+              <span class="wallet-pill mono" title="Available Store Credit Wallet Balance">Wallet ${formatWholeMoney(state.walletBalance || 0)}</span>
+            `
+                : `
+              <button type="button" class="store-nav-link" id="store-btn-signin">
+                <span class="store-nav-kicker">Hello, Guest</span>
+                <strong class="store-nav-strong">Sign in / Register</strong>
+              </button>
+              <button type="button" class="store-nav-link" id="store-btn-guest-returns">
+                <span class="store-nav-kicker">Orders &amp;</span>
+                <strong class="store-nav-strong">AI Returns</strong>
+              </button>
+            `
+            }
+            <button type="button" class="store-cart-btn" id="store-btn-cart">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/></svg>
+              <span class="store-cart-count">${cartCount}</span>
+              <span class="store-cart-label">Cart</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="store-nav-sub">
+        <div class="store-nav-sub-inner">
+          <button type="button" class="store-sub-item ${(!isCustomer || state.customerTab === 'shop') && state.shopCategory === 'ALL' ? 'active' : ''}" data-nav-cat="ALL">All Deals</button>
+          ${rawCats
+            .map(
+              (c) =>
+                `<button type="button" class="store-sub-item ${(!isCustomer || state.customerTab === 'shop') && state.shopCategory === c ? 'active' : ''}" data-nav-cat="${esc(c)}">${esc(c)}</button>`
+            )
+            .join('')}
+          ${
+            isCustomer
+              ? `
+            <span class="store-sub-sep" aria-hidden="true"></span>
+            <button type="button" class="store-sub-item ${state.customerTab === 'all' ? 'active' : ''}" data-nav-tab="all">My Overview</button>
+            <button type="button" class="store-sub-item ${state.customerTab === 'orders' ? 'active' : ''}" data-nav-tab="orders">Delivered Orders</button>
+            <button type="button" class="store-sub-item ${state.customerTab === 'returns' ? 'active' : ''}" data-nav-tab="returns">Returns &amp; Exchanges</button>
+          `
+              : ''
+          }
+        </div>
+      </div>
+    `;
+
+    document.getElementById('store-brand-home')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      state.shopCategory = 'ALL';
+      state.shopSearch = '';
+      state.shopSort = 'featured';
+      if (isCustomer) {
+        state.customerTab = 'shop';
+        updateShellChrome();
+        renderCustomerPortal();
+      } else {
+        renderShopHome(document.getElementById('portal-root'));
+      }
+    });
+
+    const navSearch = document.getElementById('store-nav-search');
+    const navCatSelect = document.getElementById('store-nav-cat-select');
+    const applyStoreSearch = () => {
+      state.shopSearch = navSearch ? navSearch.value : '';
+      state.shopCategory = navCatSelect ? navCatSelect.value : 'ALL';
+      if (isCustomer && state.customerTab !== 'shop') {
+        state.customerTab = 'shop';
+        updateShellChrome();
+        renderCustomerPortal();
+      } else {
+        renderShopHome(document.getElementById('portal-root'));
+      }
+    };
+    navSearch?.addEventListener('input', () => {
+      const pos = navSearch.selectionStart;
+      applyStoreSearch();
+      const next = document.getElementById('store-nav-search');
+      if (next) {
+        next.focus();
+        if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+      }
+    });
+    navCatSelect?.addEventListener('change', applyStoreSearch);
+    document.getElementById('store-nav-search-btn')?.addEventListener('click', applyStoreSearch);
+
+    document.getElementById('store-btn-signin')?.addEventListener('click', openAuthModal);
+    document.getElementById('store-btn-guest-returns')?.addEventListener('click', openAuthModal);
+    document.getElementById('store-btn-account')?.addEventListener('click', () => {
+      Api.clearSession();
+      state.user = null;
+      state.cart = {};
+      showToast('Signed out.', 'info');
+      routeActivePortal();
+    });
+    document.getElementById('store-btn-orders')?.addEventListener('click', () => {
+      state.customerTab = 'orders';
+      updateShellChrome();
+      renderCustomerPortal();
+    });
+    document.getElementById('store-btn-returns')?.addEventListener('click', () => {
+      state.customerTab = 'returns';
+      updateShellChrome();
+      renderCustomerPortal();
+    });
+    document.getElementById('store-btn-cart')?.addEventListener('click', () => {
+      openCartDrawer();
+    });
+
+    navBar.querySelectorAll('[data-nav-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.shopCategory = btn.dataset.navCat;
+        if (isCustomer) {
+          state.customerTab = 'shop';
+          updateShellChrome();
+          renderCustomerPortal();
+        } else {
+          renderStoreNavbar();
+          renderShopHome(document.getElementById('portal-root'));
+        }
+      });
+    });
+
+    navBar.querySelectorAll('[data-nav-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.customerTab = btn.dataset.navTab;
+        updateShellChrome();
+        renderCustomerPortal();
+      });
+    });
+  }
+
+  function updateShellChrome() {
+    const shellEl = document.getElementById('app-shell');
+    const storeNavEl = document.getElementById('store-navbar');
+    const identityEl = document.getElementById('user-identity');
+    const nameEl = document.getElementById('active-user-name');
+    const roleEl = document.getElementById('active-user-role');
+    const logoutBtn = document.getElementById('btn-logout');
+    const authBtn = document.getElementById('btn-open-auth');
+    const navEl = document.getElementById('sidebar-nav');
+    const topRightEl = document.getElementById('topbar-actions');
+
+    const isStorefrontMode = !state.user || state.user.role === 'CUSTOMER';
+    if (shellEl) shellEl.classList.toggle('is-storefront-mode', isStorefrontMode);
+    if (storeNavEl) {
+      storeNavEl.hidden = !isStorefrontMode;
+      if (isStorefrontMode) renderStoreNavbar();
+    }
+
+    if (!state.user) {
+      identityEl.hidden = true;
+      logoutBtn.hidden = true;
+      authBtn.textContent = 'Sign in / Register';
+      navEl.innerHTML = '';
+      return;
+    }
+
+    identityEl.hidden = false;
+    nameEl.textContent = state.user.fullName;
+    roleEl.textContent = state.user.role;
+    logoutBtn.hidden = false;
+    authBtn.textContent = 'Switch account';
+
+    if (state.user.role === 'CUSTOMER') {
+      navEl.innerHTML = `
+        <div class="nav-group-label">Customer</div>
+        <button type="button" class="nav-item ${state.customerTab === 'shop' ? 'active' : ''}" data-cust-tab="shop">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+            <span>Shop Store</span>
+          </span>
+          <span class="nav-count">${state.shopProducts.length}</span>
+        </button>
+        <button type="button" class="nav-item ${state.customerTab === 'all' ? 'active' : ''}" data-cust-tab="all">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Overview</span>
+          </span>
+        </button>
+        <button type="button" class="nav-item ${state.customerTab === 'orders' ? 'active' : ''}" data-cust-tab="orders">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+            <span>Delivered Orders</span>
+          </span>
+          <span class="nav-count">${state.customerOrders.length}</span>
+        </button>
+        <button type="button" class="nav-item ${state.customerTab === 'returns' ? 'active' : ''}" data-cust-tab="returns">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+            <span>Returns Tracker</span>
+          </span>
+          <span class="nav-count">${state.customerRmas.length}</span>
+        </button>
+      `;
+      topRightEl.innerHTML = `
+        <button type="button" class="topbar-cmdk-btn" id="btn-open-cmdk" aria-label="Open quick search">
+          <span>Search / Jump</span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
+        <span class="page-meta-inline topbar-user-name">${esc(state.user.fullName)}</span>
+      `;
+    } else if (state.user.role === 'SUPPORT_AGENT' || state.user.role === 'ADMIN') {
+      const pending = state.adminAnalytics ? state.adminAnalytics.pendingReviewCount : 0;
+      const aiAutoApproved = state.adminAnalytics
+        ? (state.adminAnalytics.aiAutoApprovedQueueCount ?? 0)
+        : 0;
+      const highRisk = state.adminAnalytics ? state.adminAnalytics.highRiskFraudCount : 0;
+      navEl.innerHTML = `
+        <div class="nav-group-label">Support Operations</div>
+        <button type="button" class="nav-item ${state.adminFilter === 'ALL' ? 'active' : ''}" data-side-filter="ALL">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            <span>All RMAs</span>
+          </span>
+          <span class="nav-count">${state.adminAnalytics ? state.adminAnalytics.totalRmas : 0}</span>
+        </button>
+        <button type="button" class="nav-item ${state.adminFilter === 'PENDING_REVIEW' ? 'active' : ''}" data-side-filter="PENDING_REVIEW">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>Pending Review</span>
+          </span>
+          <span class="nav-count">${pending}</span>
+        </button>
+        <button type="button" class="nav-item ${state.adminFilter === 'AI_AUTO_APPROVED' ? 'active' : ''}" data-side-filter="AI_AUTO_APPROVED">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <span>AI Auto-Approved</span>
+          </span>
+          <span class="nav-count">${aiAutoApproved}</span>
+        </button>
+        <button type="button" class="nav-item ${state.adminFilter === 'HIGH_RISK' ? 'active' : ''}" data-side-filter="HIGH_RISK">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span>High-Risk Fraud</span>
+          </span>
+          <span class="nav-count">${highRisk}</span>
+        </button>
+      `;
+      topRightEl.innerHTML = `
+        <button type="button" class="topbar-cmdk-btn" id="btn-open-cmdk" aria-label="Open quick search">
+          <span>Search / Jump</span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
+        <span class="page-meta-inline topbar-user-name">${esc(state.user.fullName)}</span>
+      `;
+    } else if (state.user.role === 'WAREHOUSE_OPS') {
+      navEl.innerHTML = `
+        <div class="nav-group-label">Warehouse · Gate 4B</div>
+        <button type="button" class="nav-item active" data-wh-nav="dock">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+            <span>Dock Receiving</span>
+          </span>
+          <span class="nav-count">${state.warehouseInbound.length}</span>
+        </button>
+      `;
+      topRightEl.innerHTML = `
+        <button type="button" class="topbar-cmdk-btn" id="btn-open-cmdk" aria-label="Open quick search">
+          <span>Search / Jump</span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
+        <span class="page-meta-inline topbar-user-name">${esc(state.user.fullName)}</span>
+      `;
+    }
+
+    const cmdkBtn = document.getElementById('btn-open-cmdk');
+    if (cmdkBtn) cmdkBtn.addEventListener('click', openCmdk);
+  }
+
+  function renderLoadingSkeleton() {
+    document.getElementById('portal-root').innerHTML = `
+      <div class="skeleton-stack" aria-busy="true" aria-label="Loading workspace">
+        <div class="skeleton-line" style="width: 220px; height: 22px;"></div>
+        <div class="skeleton-block"></div>
+        <div class="skeleton-block"></div>
+      </div>
+    `;
+  }
+
+  async function loadPublicShop() {
+    renderLoadingSkeleton();
+    try {
+      const products = await Api.getShopProducts();
+      state.shopProducts = Array.isArray(products) ? products : [];
+      updateShellChrome();
+      renderShopHome(document.getElementById('portal-root'));
+    } catch {
+      document.getElementById('portal-root').innerHTML = `
+        <div class="empty-state">
+          <h3>Unable to load storefront</h3>
+          <p>Check server connectivity or sign in to continue.</p>
+          <button type="button" class="btn btn-primary" id="btn-empty-signin">Sign in</button>
+        </div>
+      `;
+      document.getElementById('btn-empty-signin')?.addEventListener('click', openAuthModal);
+    }
+  }
+
+  async function routeActivePortal() {
+    Charts.destroyCharts();
+    updateShellChrome();
+
+    if (!state.user) {
+      await loadPublicShop();
+      return;
+    }
+
+    renderLoadingSkeleton();
+
+    if (state.user.role === 'CUSTOMER') {
+      await loadCustomerPortal();
+    } else if (state.user.role === 'SUPPORT_AGENT' || state.user.role === 'ADMIN') {
+      await loadAdminPortal();
+    } else if (state.user.role === 'WAREHOUSE_OPS') {
+      await loadWarehousePortal();
+    }
+  }
+
+  // ============================================================================
+  // PORTAL A: CUSTOMER PORTAL
+  // ============================================================================
+
+  async function loadCustomerPortal() {
+    try {
+      const [products, orders, rmas, walletRes] = await Promise.all([
+        Api.getShopProducts(),
+        Api.getCustomerOrders(),
+        Api.getCustomerRmas(),
+        Api.getCustomerWallet().catch(() => ({ storeCreditBalance: state.user?.storeCreditBalance ?? 0 })),
+      ]);
+      state.shopProducts = Array.isArray(products) ? products : [];
+      state.customerOrders = Array.isArray(orders) ? orders : [];
+      state.customerRmas = Array.isArray(rmas) ? rmas : [];
+      state.walletBalance = Number(walletRes?.storeCreditBalance ?? 0);
+      if (state.user) state.user.storeCreditBalance = state.walletBalance;
+      updateShellChrome();
+      renderCustomerPortal();
+    } catch {
+      document.getElementById('portal-root').innerHTML = `
+        <div class="empty-state">
+          <h3>Unable to load orders</h3>
+          <p>Check your connection or select another workspace from the sidebar.</p>
+        </div>
+      `;
+    }
+  }
+
+  function buildFiveStageStepper(status) {
+    const isRejected = status === 'REJECTED';
+    const stages = [
+      { label: 'Requested', sub: 'Submitted' },
+      { label: isRejected ? 'Rejected' : 'Approved', sub: isRejected ? 'Closed' : status === 'AI_AUTO_APPROVED' ? 'AI Auto' : 'Authorized' },
+      { label: 'In Transit', sub: 'Carrier scan' },
+      { label: 'Inspected', sub: 'Dock QA' },
+      { label: 'Resolved', sub: 'Completed' },
+    ];
+
+    let activeIdx = 0;
+    if (status === 'REQUESTED' || status === 'PENDING_REVIEW') activeIdx = 0;
+    else if (status === 'AI_AUTO_APPROVED' || status === 'APPROVED' || status === 'REJECTED') activeIdx = 1;
+    else if (status === 'IN_TRANSIT') activeIdx = 2;
+    else if (status === 'RECEIVED' || status === 'INSPECTED') activeIdx = 3;
+    else if (status === 'RESOLVED') activeIdx = 4;
+
+    return `
+      <div class="stepper" role="list" aria-label="Return Lifecycle Progress">
+        ${stages
+          .map((st, idx) => {
+            let cls = '';
+            if (isRejected && idx === 1) cls = 'rejected';
+            else if (isRejected && idx > 1) cls = '';
+            else if (idx < activeIdx || (status === 'RESOLVED' && idx === 4)) cls = 'completed';
+            else if (idx === activeIdx) cls = 'current';
+            return `
+              <div class="step-node ${cls}" role="listitem">
+                <div class="step-rail" aria-hidden="true"></div>
+                <span class="step-label">${esc(st.label)}</span>
+                <span class="step-sub">${esc(st.sub)}</span>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  async function checkoutCartItems(items, applyStoreCredit = state.applyStoreCredit) {
+    if (!state.user) {
+      state.pendingOrderItems = items;
+      showToast('Sign in with your @gmail.com account to complete your purchase.', 'info');
+      openAuthModal();
+      renderShopHome(document.getElementById('portal-root'));
+      return;
+    }
+    if (state.user.role !== 'CUSTOMER') {
+      showToast('Switch to a @gmail.com Customer account to place orders.', 'warning');
+      return;
+    }
+    try {
+      const order = await Api.placeCustomerOrder(items, Boolean(applyStoreCredit));
+      state.cart = {};
+      state.pendingOrderItems = null;
+      if (typeof order.remainingStoreCredit === 'number') {
+        state.walletBalance = Number(order.remainingStoreCredit);
+        state.user.storeCreditBalance = state.walletBalance;
+      }
+      const creditMsg =
+        order.storeCreditApplied > 0
+          ? ` (Applied ${formatMoney(order.storeCreditApplied)} Store Credit)`
+          : '';
+      showToast(`Order ${order.orderNumber} placed & delivered!${creditMsg}`, 'success');
+      state.customerTab = 'orders';
+      await loadCustomerPortal();
+    } catch {
+      renderShopHome(document.getElementById('portal-root'));
+    }
+  }
+
+  function getActiveVariant(product) {
+    const variants = Array.isArray(product?.variants) ? product.variants : [];
+    if (variants.length === 0) return null;
+    const chosenId = state.selectedVariants[product.id];
+    return variants.find((v) => v.id === chosenId) || variants[0];
+  }
+
+  function openProductDetail(productId) {
+    const products = state.shopProducts || [];
+    const prod = products.find((p) => p.id === productId);
+    if (!prod) return;
+
+    const backdrop = document.getElementById('product-detail-backdrop');
+    const titleEl = document.getElementById('pdp-title');
+    const skuEl = document.getElementById('pdp-sku');
+    const bodyEl = document.getElementById('pdp-body');
+    if (!backdrop || !bodyEl) return;
+
+    let activeVariant = getActiveVariant(prod);
+    let activeImgIdx = 0;
+
+    function renderPdp() {
+      const variants = Array.isArray(prod.variants) ? prod.variants : [];
+      const imgs = (activeVariant && activeVariant.images && activeVariant.images.length > 0)
+        ? activeVariant.images
+        : (prod.referenceImageUrl ? [prod.referenceImageUrl] : []);
+      if (activeImgIdx >= imgs.length) activeImgIdx = 0;
+
+      const unitPrice = activeVariant ? activeVariant.price : prod.price;
+      const stock = activeVariant ? activeVariant.stock : prod.sellableStock;
+      const outOfStock = stock <= 0;
+      const mrp = prod.mrp && prod.mrp > unitPrice ? prod.mrp : null;
+      const discountPct = mrp ? Math.round(((mrp - unitPrice) / mrp) * 100) : 0;
+
+      skuEl.textContent = `${prod.brand ? `${prod.brand} · ` : ''}${prod.sku} · ${prod.category}`;
+      titleEl.textContent = prod.name;
+
+      const thumbsHtml = imgs
+        .map(
+          (src, idx) => `
+          <button type="button" class="pdp-thumb ${idx === activeImgIdx ? 'active' : ''}" data-pdp-img="${idx}" aria-label="View image ${idx + 1}">
+            ${renderResilientImg(src, `${prod.name} view ${idx + 1}`, prod.sku)}
+          </button>
+        `
+        )
+        .join('');
+
+      const variantsHtml = variants.length > 0
+        ? `
+          <div class="pdp-section">
+            <div class="pdp-label">Variant: <strong>${esc(activeVariant.name)} · ${esc(activeVariant.storage)}</strong></div>
+            <div class="pdp-variant-list">
+              ${variants
+                .map(
+                  (v) => `
+                <button type="button" class="pdp-variant-btn ${activeVariant && v.id === activeVariant.id ? 'active' : ''}" data-pdp-var="${esc(v.id)}">
+                  <span class="swatch-dot" style="background:${esc(v.colorHex)};"></span>
+                  <span>${esc(v.name)} (${esc(v.storage)})</span>
+                </button>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+        : '';
+
+      const specsHtml = Array.isArray(prod.specs) && prod.specs.length > 0
+        ? `
+          <div class="pdp-section">
+            <div class="pdp-label">Key Specifications</div>
+            <div class="pdp-specs">
+              ${prod.specs
+                .map(
+                  (s) => `
+                <div class="pdp-spec-row">
+                  <span class="pdp-spec-key">${esc(s.label)}</span>
+                  <span class="pdp-spec-val">${esc(s.value)}</span>
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+        : '';
+
+      bodyEl.innerHTML = `
+        <div class="pdp-gallery">
+          <div class="pdp-main-img">
+            ${renderResilientImg(imgs[activeImgIdx] || prod.referenceImageUrl, prod.name, prod.sku)}
+          </div>
+          ${imgs.length > 1 ? `<div class="pdp-thumbs">${thumbsHtml}</div>` : ''}
+        </div>
+        <div class="pdp-info">
+          <div class="pdp-price-block">
+            <span class="shop-price" style="font-size:24px;">${formatMoney(unitPrice)}</span>
+            ${mrp ? `<span class="shop-mrp">${formatMoney(mrp)}</span>` : ''}
+            ${discountPct > 0 ? `<span class="badge badge-success">${discountPct}% OFF</span>` : ''}
+          </div>
+          <div class="pdp-badges">
+            ${
+              prod.isReturnable
+                ? `<span class="badge badge-success">${prod.returnWindowDays}-Day Return &amp; Variant Exchange</span>`
+                : `<span class="badge badge-muted">Non-Returnable Hygiene SKU</span>`
+            }
+            <span class="mono" style="font-size:11.5px;color:${outOfStock ? 'var(--sem-crimson)' : '#047857'};">
+              ${outOfStock ? 'Out of stock' : `${stock} units ready to ship`}
+            </span>
+          </div>
+          ${prod.description ? `<p class="pdp-desc">${esc(prod.description)}</p>` : ''}
+          ${variantsHtml}
+          ${specsHtml}
+          <div class="pdp-buy-row">
+            <select id="pdp-qty" class="pdp-qty-select" aria-label="Quantity">
+              ${[1, 2, 3].map((n) => `<option value="${n}">Qty: ${n}</option>`).join('')}
+            </select>
+            <button type="button" class="btn btn-secondary" id="pdp-add-bag" ${outOfStock ? 'disabled' : ''}>Add to Bag</button>
+            <button type="button" class="btn btn-primary" id="pdp-buy-now" ${outOfStock ? 'disabled' : ''}>Buy Now</button>
+          </div>
+        </div>
+      `;
+
+      bodyEl.querySelectorAll('[data-pdp-img]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeImgIdx = Number(btn.dataset.pdpImg || 0);
+          renderPdp();
+        });
+      });
+
+      bodyEl.querySelectorAll('[data-pdp-var]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const vid = btn.dataset.pdpVar;
+          state.selectedVariants[prod.id] = vid;
+          activeVariant = variants.find((v) => v.id === vid) || activeVariant;
+          activeImgIdx = 0;
+          renderPdp();
+          if (state.customerTab === 'shop' || !state.user) {
+            renderShopHome(document.getElementById('portal-root'));
+          }
+        });
+      });
+
+      document.getElementById('pdp-add-bag')?.addEventListener('click', () => {
+        const qty = Math.max(1, Number(document.getElementById('pdp-qty')?.value || 1));
+        const key = activeVariant ? `${prod.id}::${activeVariant.id}` : prod.id;
+        state.cart[key] = (state.cart[key] || 0) + qty;
+        showToast(`Added ${prod.name}${activeVariant ? ` (${activeVariant.name})` : ''} to bag.`, 'success');
+        closeProductDetail();
+        renderStoreNavbar();
+        renderShopHome(document.getElementById('portal-root'));
+      });
+
+      document.getElementById('pdp-buy-now')?.addEventListener('click', async () => {
+        const qty = Math.max(1, Number(document.getElementById('pdp-qty')?.value || 1));
+        closeProductDetail();
+        await checkoutCartItems([
+          { productId: prod.id, variantId: activeVariant ? activeVariant.id : undefined, quantity: qty },
+        ]);
+      });
+    }
+
+    renderPdp();
+    backdrop.hidden = false;
+  }
+
+  function closeProductDetail() {
+    const backdrop = document.getElementById('product-detail-backdrop');
+    if (backdrop) backdrop.hidden = true;
+  }
+
+  function formatWholeMoney(amount) {
+    const num = Number(amount || 0);
+    const hasCents = Math.abs(num - Math.round(num)) > 0.001;
+    return `₹${num.toLocaleString('en-IN', {
+      minimumFractionDigits: hasCents ? 2 : 0,
+      maximumFractionDigits: hasCents ? 2 : 0,
+    })}`;
+  }
+
+  function getProductRating(product) {
+    const map = {
+      'prod-mbp-2026': { stars: '4.9', reviews: '1,420' },
+      'prod-zfold8-ultra': { stars: '4.8', reviews: '860' },
+      'prod-iphone-16-plus': { stars: '4.8', reviews: '2,310' },
+      'prod-iphone-16': { stars: '4.9', reviews: '4,890' },
+      'prod-asus-vivo16': { stars: '4.6', reviews: '1,180' },
+      'prod-oneplus-15r': { stars: '4.7', reviews: '3,140' },
+      'prod-mon-340': { stars: '4.7', reviews: '640' },
+      'prod-anc-900': { stars: '4.8', reviews: '1,920' },
+      'prod-kb-075': { stars: '4.6', reviews: '730' },
+      'prod-dck-210': { stars: '4.5', reviews: '410' },
+    };
+    return map[product.id] || { stars: '4.4', reviews: '290' };
+  }
+
+  function renderShopProductCard(p) {
+    const activeVar = getActiveVariant(p);
+    const unitPrice = activeVar ? activeVar.price : p.price;
+    const stock = activeVar ? activeVar.stock : p.sellableStock;
+    const outOfStock = stock <= 0;
+    const cartKey = activeVar ? `${p.id}::${activeVar.id}` : p.id;
+    const inBag = state.cart[cartKey] || 0;
+    const primaryImg = (activeVar && activeVar.images && activeVar.images[0]) || p.referenceImageUrl;
+    const mrp = p.mrp && p.mrp > unitPrice ? p.mrp : null;
+    const discountPct = mrp ? Math.round(((mrp - unitPrice) / mrp) * 100) : 0;
+    const savings = mrp ? mrp - unitPrice : 0;
+    const rating = getProductRating(p);
+    const variants = Array.isArray(p.variants) ? p.variants : [];
+
+    const swatchHtml =
+      variants.length > 1
+        ? `
+          <div class="swatch-row" aria-label="Color variants">
+            ${variants
+              .map(
+                (v) => `
+              <button
+                type="button"
+                class="swatch-pill ${activeVar && v.id === activeVar.id ? 'active' : ''}"
+                data-pick-variant="${esc(p.id)}::${esc(v.id)}"
+                title="${esc(v.name)} (${esc(v.storage)})"
+              >
+                <span class="swatch-dot" style="background:${esc(v.colorHex)};"></span>
+                <span>${esc(v.name)}</span>
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+        `
+        : activeVar
+          ? `<div class="ecom-variant-sub">${esc(activeVar.name)} · ${esc(activeVar.storage)}</div>`
+          : '';
+
+    return `
+      <article class="ecom-card">
+        <div class="ecom-img-stage" data-open-pdp="${esc(p.id)}" role="button" tabindex="0" aria-label="Inspect ${esc(p.name)}">
+          ${discountPct > 0 ? `<span class="ecom-deal-badge">${discountPct}% OFF</span>` : ''}
+          ${
+            p.isReturnable
+              ? `<span class="ecom-assured-pill">AI Return Protected</span>`
+              : `<span class="ecom-assured-pill is-muted">Final Sale</span>`
+          }
+          ${renderResilientImg(primaryImg, p.name, p.sku)}
+        </div>
+        <div class="ecom-card-body">
+          <div class="ecom-brand-line">
+            <span class="ecom-brand">${esc(p.brand || p.category)}</span>
+            <span class="ecom-rating">
+              <span class="ecom-rating-pill">${rating.stars} ★</span>
+              <span class="ecom-reviews">(${rating.reviews})</span>
+            </span>
+          </div>
+          <h3 class="ecom-title" data-open-pdp="${esc(p.id)}">${esc(p.name)}</h3>
+          ${swatchHtml}
+          <div class="ecom-price-block">
+            <div class="ecom-price-row">
+              <span class="ecom-price">${formatWholeMoney(unitPrice)}</span>
+              ${mrp ? `<span class="ecom-mrp">${formatWholeMoney(mrp)}</span>` : ''}
+              ${savings > 0 ? `<span class="ecom-save">Save ${formatWholeMoney(savings)}</span>` : ''}
+            </div>
+            <div class="ecom-delivery-line">
+              ${
+                outOfStock
+                  ? '<span style="color:var(--sem-crimson);font-weight:600;">Currently out of stock</span>'
+                  : `<span>Free delivery · <strong>${stock} left</strong></span>`
+              }
+              ${p.isReturnable ? ` · <span>${p.returnWindowDays}d exchange</span>` : ''}
+            </div>
+          </div>
+          <div class="ecom-card-actions">
+            <button
+              type="button"
+              class="btn-ecom-cart"
+              data-add-cart="${esc(cartKey)}"
+              ${outOfStock ? 'disabled' : ''}
+            >
+              ${inBag > 0 ? `In Cart (${inBag})` : 'Add to Cart'}
+            </button>
+            <button
+              type="button"
+              class="btn-ecom-buy"
+              data-buy-now="${esc(cartKey)}"
+              ${outOfStock ? 'disabled' : ''}
+            >
+              Buy Now
+            </button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderShopHome(root) {
+    const products = state.shopProducts || [];
+    const rawCats = Array.from(new Set(products.map((p) => p.category)));
+    const categoryOrder = ['Smartphones', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
+    rawCats.sort((a, b) => {
+      const ia = categoryOrder.indexOf(a);
+      const ib = categoryOrder.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    const categories = ['ALL', ...rawCats];
+
+    const query = state.shopSearch.trim().toLowerCase();
+    let filtered = products.filter((p) => {
+      const catOk = state.shopCategory === 'ALL' || p.category === state.shopCategory;
+      const qOk =
+        !query ||
+        p.name.toLowerCase().includes(query) ||
+        (p.brand || '').toLowerCase().includes(query) ||
+        p.category.toLowerCase().includes(query) ||
+        p.sku.toLowerCase().includes(query);
+      return catOk && qOk;
+    });
+
+    if (state.shopSort === 'price_asc') {
+      filtered = [...filtered].sort((a, b) => a.price - b.price);
+    } else if (state.shopSort === 'price_desc') {
+      filtered = [...filtered].sort((a, b) => b.price - a.price);
+    } else if (state.shopSort === 'discount') {
+      const disc = (p) => (p.mrp && p.mrp > p.price ? (p.mrp - p.price) / p.mrp : 0);
+      filtered = [...filtered].sort((a, b) => disc(b) - disc(a));
+    }
+
+    const cartEntries = Object.entries(state.cart)
+      .map(([cartKey, qty]) => {
+        const [productId, variantId] = cartKey.split('::');
+        const prod = products.find((p) => p.id === productId);
+        if (!prod || qty <= 0) return null;
+        const variants = Array.isArray(prod.variants) ? prod.variants : [];
+        const variant = (variantId && variants.find((v) => v.id === variantId)) || variants[0] || null;
+        const unitPrice = variant ? variant.price : prod.price;
+        return { cartKey, prod, variant, unitPrice, qty };
+      })
+      .filter(Boolean);
+    const cartCount = cartEntries.reduce((s, e) => s + e.qty, 0);
+    const cartTotal = cartEntries.reduce((s, e) => s + e.unitPrice * e.qty, 0);
+
+    // Build 4-card Flipkart/Amazon-style promo mosaic from real catalog products
+    const promoCardSpecs = [
+      {
+        productId: 'prod-oneplus-15r',
+        eyebrow: 'FLASH DEAL · 120W SUPERVOOC',
+        headline: 'From ₹42,999*',
+        sub: 'OnePlus 15R 5G · Electric Violet',
+        badge: '10% OFF + Exchange',
+        tone: 'promo-crimson',
+      },
+      {
+        productId: 'prod-zfold8-ultra',
+        eyebrow: 'FLAGSHIP FOLDABLE',
+        headline: 'Save ₹15,000',
+        sub: 'Galaxy Z Fold8 Ultra 5G',
+        badge: '200MP ProVisual',
+        tone: 'promo-violet',
+      },
+      {
+        productId: 'prod-mbp-2026',
+        eyebrow: 'PRO CREATOR SERIES',
+        headline: 'Apple M5 Pro',
+        sub: 'MacBook Pro 14" · 24GB RAM',
+        badge: '15-Day AI Return',
+        tone: 'promo-amber',
+      },
+      {
+        productId: 'prod-iphone-16',
+        eyebrow: 'BESTSELLER SERIES',
+        headline: 'From ₹74,900',
+        sub: 'iPhone 16 & 16 Plus 5G',
+        badge: '+10% Credit Bonus',
+        tone: 'promo-teal',
+      },
+    ];
+
+    const promoMosaicHtml = promoCardSpecs
+      .map((spec) => {
+        const prod = products.find((p) => p.id === spec.productId) || products[0];
+        if (!prod) return '';
+        return `
+          <article class="ecom-promo-card ${spec.tone}" data-open-pdp="${esc(prod.id)}" role="button" tabindex="0">
+            <div class="ecom-promo-copy">
+              <span class="ecom-promo-eyebrow">${esc(spec.eyebrow)}</span>
+              <div class="ecom-promo-headline">${esc(spec.headline)}</div>
+              <div class="ecom-promo-sub">${esc(spec.sub)}</div>
+            </div>
+            <div class="ecom-promo-stage">
+              ${renderResilientImg(prod.referenceImageUrl, prod.name, prod.sku)}
+            </div>
+            <div class="ecom-promo-foot">${esc(spec.badge)}</div>
+          </article>
+        `;
+      })
+      .join('');
+
+    const showShowcaseSections =
+      state.shopCategory === 'ALL' && !query && state.shopSort === 'featured';
+
+    let catalogSectionsHtml = '';
+    if (filtered.length === 0) {
+      catalogSectionsHtml = `<div class="empty-state"><h3>No matching products</h3><p>Try clearing your search or selecting another category.</p></div>`;
+    } else if (showShowcaseSections) {
+      const phones = filtered.filter((p) => p.category === 'Smartphones');
+      const laptopsAndGear = filtered.filter((p) => p.category !== 'Smartphones');
+      catalogSectionsHtml = `
+        ${
+          phones.length > 0
+            ? `
+          <section class="ecom-shelf is-flipkart-shelf">
+            <div class="ecom-shelf-head">
+              <div>
+                <h2 class="ecom-shelf-title">Flagship Smartphones &amp; Foldables</h2>
+                <p class="ecom-shelf-sub">Pick your color &amp; storage variant · 15-day instant exchange &amp; returns</p>
+              </div>
+              <button type="button" class="link-btn" data-shop-cat="Smartphones">View all Smartphones →</button>
+            </div>
+            <div class="ecom-grid">${phones.map(renderShopProductCard).join('')}</div>
+          </section>
+        `
+            : ''
+        }
+        ${
+          laptopsAndGear.length > 0
+            ? `
+          <section class="ecom-shelf">
+            <div class="ecom-shelf-head">
+              <div>
+                <h2 class="ecom-shelf-title">Pro Laptops, Monitors &amp; Desk Essentials</h2>
+                <p class="ecom-shelf-sub">Enterprise-grade gear backed by multimodal AI return triage</p>
+              </div>
+              <button type="button" class="link-btn" data-shop-cat="Laptops">Filter Laptops →</button>
+            </div>
+            <div class="ecom-grid">${laptopsAndGear.map(renderShopProductCard).join('')}</div>
+          </section>
+        `
+            : ''
+        }
+      `;
+    } else {
+      catalogSectionsHtml = `
+        <section class="ecom-shelf">
+          <div class="ecom-shelf-head">
+            <div>
+              <h2 class="ecom-shelf-title">${esc(state.shopCategory === 'ALL' ? 'Search Results' : state.shopCategory)} (${filtered.length})</h2>
+              <p class="ecom-shelf-sub">${query ? `Showing matches for "${esc(state.shopSearch)}"` : 'Sorted catalog view'}</p>
+            </div>
+          </div>
+          <div class="ecom-grid">${filtered.map(renderShopProductCard).join('')}</div>
+        </section>
+      `;
+    }
+
+    root.innerHTML = `
+      ${
+        cartCount > 0
+          ? `
+      <div class="shop-bag-bar" id="shop-bag-bar">
+        <div class="shop-bag-info">
+          <strong>Shopping Cart:</strong> ${cartCount} item${cartCount > 1 ? 's' : ''} · <span class="mono">${formatWholeMoney(cartTotal)}</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-bag">Clear Cart</button>
+          <button type="button" class="btn-ecom-buy" id="btn-checkout-bag">Place Order (${formatWholeMoney(cartTotal)})</button>
+        </div>
+      </div>
+      `
+          : ''
+      }
+
+      ${
+        showShowcaseSections
+          ? `
+      <!-- Flipkart / Amazon Multi-Card Promo Mosaic -->
+      <section class="ecom-promo-mosaic" aria-label="Featured Promotions">
+        ${promoMosaicHtml}
+      </section>
+      `
+          : `
+      <div class="ecom-sort-bar">
+        <span class="section-caption">Showing ${filtered.length} product${filtered.length === 1 ? '' : 's'}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label for="shop-sort-select" class="section-caption">Sort by:</label>
+          <select id="shop-sort-select" class="ecom-sort-select">
+            <option value="featured" ${state.shopSort === 'featured' ? 'selected' : ''}>Featured</option>
+            <option value="discount" ${state.shopSort === 'discount' ? 'selected' : ''}>Biggest Discount</option>
+            <option value="price_asc" ${state.shopSort === 'price_asc' ? 'selected' : ''}>Price: Low to High</option>
+            <option value="price_desc" ${state.shopSort === 'price_desc' ? 'selected' : ''}>Price: High to Low</option>
+          </select>
+        </div>
+      </div>
+      `
+      }
+
+      ${catalogSectionsHtml}
+    `;
+
+    document.getElementById('shop-sort-select')?.addEventListener('change', (e) => {
+      state.shopSort = e.target.value;
+      renderShopHome(root);
+    });
+
+    root.querySelectorAll('[data-shop-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.shopCategory = btn.dataset.shopCat;
+        renderStoreNavbar();
+        renderShopHome(root);
+      });
+    });
+
+    root.querySelectorAll('[data-open-pdp]').forEach((el) => {
+      el.addEventListener('click', () => openProductDetail(el.dataset.openPdp));
+    });
+
+    root.querySelectorAll('[data-pick-variant]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [pid, vid] = btn.dataset.pickVariant.split('::');
+        state.selectedVariants[pid] = vid;
+        renderShopHome(root);
+      });
+    });
+
+    root.querySelectorAll('[data-add-cart]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cartKey = btn.dataset.addCart;
+        state.cart[cartKey] = (state.cart[cartKey] || 0) + 1;
+        showToast('Added to shopping cart.', 'success');
+        renderStoreNavbar();
+        renderShopHome(root);
+      });
+    });
+
+    root.querySelectorAll('[data-buy-now]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const [productId, variantId] = btn.dataset.buyNow.split('::');
+        btn.disabled = true;
+        btn.textContent = 'Placing...';
+        await checkoutCartItems([{ productId, variantId: variantId || undefined, quantity: 1 }]);
+      });
+    });
+
+    document.getElementById('btn-clear-bag')?.addEventListener('click', () => {
+      state.cart = {};
+      renderStoreNavbar();
+      renderShopHome(root);
+    });
+
+    document.getElementById('btn-checkout-bag')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Placing Order...';
+      const items = cartEntries.map((e) => ({
+        productId: e.prod.id,
+        variantId: e.variant ? e.variant.id : undefined,
+        quantity: e.qty,
+      }));
+      await checkoutCartItems(items);
+    });
+  }
+
+  function renderCustomerPortal() {
+    const root = document.getElementById('portal-root');
+    if (state.customerTab === 'shop') {
+      renderShopHome(root);
+      return;
+    }
+    const showOrders = state.customerTab === 'all' || state.customerTab === 'orders';
+    const showReturns = state.customerTab === 'all' || state.customerTab === 'returns';
+
+    const ordersHtml =
+      state.customerOrders.length === 0
+        ? `<div class="empty-state"><h3>No delivered orders</h3><p>Delivered orders eligible for return will appear here.</p></div>`
+        : state.customerOrders
+            .map(
+              (order) => `
+          <article class="order-group">
+            <div class="order-group-head">
+              <div class="order-head-left">
+                <span class="copy-inline">
+                  <span class="order-id">${esc(order.orderNumber)}</span>
+                  ${renderCopyBtn(order.orderNumber, 'Order ID')}
+                </span>
+                <span>·</span>
+                <span>Delivered ${formatDateOnly(order.deliveredDate)}</span>
+                <span>·</span>
+                <span class="mono">${formatMoney(order.totalAmount)}</span>
+              </div>
+              <span>${order.orderItems.length} item${order.orderItems.length === 1 ? '' : 's'}</span>
+            </div>
+            <div>
+              ${order.orderItems
+                .map((item) => {
+                  const eligTone =
+                    item.eligibilityStatus === 'Eligible for Return'
+                      ? 'tone-emerald'
+                      : item.eligibilityStatus === 'Return Window Expired'
+                        ? 'tone-amber'
+                        : 'tone-slate';
+                  return `
+                  <div class="order-item-row">
+                    <div class="thumb-box">
+                      ${renderResilientImg(item.referenceImageUrl, item.productName, item.sku)}
+                    </div>
+                    <div class="item-body">
+                      <h4 class="item-name">${esc(item.productName)}</h4>
+                      <div class="item-sub">
+                        <span class="mono sku-token">${esc(item.sku)}</span>
+                        ${item.variantName ? `<span>·</span><span class="badge badge-muted">${esc(item.variantName)}</span>` : ''}
+                        <span>·</span>
+                        <span class="tabular">${formatMoney(item.unitPrice)}</span>
+                        <span>·</span>
+                        <span>${item.remainingQuantity} of ${item.quantityPurchased} returnable</span>
+                      </div>
+                      <div class="item-elig-row">
+                        <span class="status-inline ${eligTone}"><span class="status-dot" aria-hidden="true"></span>${esc(item.eligibilityStatus)}</span>
+                        <span style="color:var(--ink-muted);">${esc(item.eligibilityReason)}</span>
+                      </div>
+                    </div>
+                    <div class="order-item-action">
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        data-open-rma="true"
+                        data-order-id="${esc(order.id)}"
+                        data-item-id="${esc(item.id)}"
+                        ${item.eligible ? '' : 'disabled'}
+                      >
+                        Return / Exchange
+                      </button>
+                    </div>
+                  </div>
+                `;
+                })
+                .join('')}
+            </div>
+          </article>
+        `
+            )
+            .join('');
+
+    const rmasHtml =
+      state.customerRmas.length === 0
+        ? `<div class="empty-state"><h3>No return requests</h3><p>Start a return from any eligible delivered item above.</p></div>`
+        : state.customerRmas
+            .map((rma) => {
+              const pendingAge = formatPendingAge(rma);
+              return `
+          <article class="rma-panel" id="cust-rma-${esc(rma.rmaCode)}">
+            <div class="rma-panel-top">
+              <div>
+                <div class="rma-title-line">
+                  <span class="copy-inline">
+                    <span class="rma-code">${esc(rma.rmaCode)}</span>
+                    ${renderCopyBtn(rma.rmaCode, 'RMA code')}
+                  </span>
+                  ${renderStatusInline(rma.status)}
+                  ${pendingAge ? `<span class="sla-age">· ${esc(pendingAge)}</span>` : ''}
+                  <span style="color:var(--ink-faint);">·</span>
+                  <span style="font-size:12px;color:var(--ink-secondary);">${esc(humanReason(rma.reasonCode))}</span>
+                </div>
+                <div class="item-sub" style="margin-top:4px;">
+                  <strong style="color:var(--ink-primary);font-weight:600;">${esc(rma.productName)}</strong>
+                  ${rma.variantName ? `<span>·</span><span class="badge badge-muted">${esc(rma.variantName)}</span>` : ''}
+                  ${rma.exchangeVariant ? `<span>·</span><span class="badge badge-success">Exchange → ${esc(rma.exchangeVariant)}</span>` : ''}
+                  <span>·</span>
+                  <span class="mono sku-token">${esc(rma.sku)}</span>
+                  <span>·</span>
+                  <span>Qty ${rma.quantity}</span>
+                  <span>·</span>
+                  <span class="mono">${esc(rma.orderNumber)}</span>
+                </div>
+              </div>
+              <div class="rma-amounts">
+                <div class="amount-col">
+                  <span class="amount-label">Refund</span>
+                  <span class="amount-val">${formatMoney(rma.refundAmount)}</span>
+                  <span class="gst-sub">Incl. 18% GST</span>
+                </div>
+                <div class="amount-col">
+                  <span class="amount-label">Restocking fee</span>
+                  <span class="amount-val">${formatMoney(rma.restockingFee)}</span>
+                </div>
+              </div>
+            </div>
+
+            ${buildFiveStageStepper(rma.status)}
+
+            <div class="triage-note">
+              <div class="triage-note-head">
+                <span>AI Triage &amp; Fraud Guardrails</span>
+                <span class="mono" style="font-weight:500;color:var(--ink-muted);">${esc(rma.aiRecommendedAction)} · ${rma.visionConfidenceScore}% confidence · Risk ${rma.fraudRiskScore}/100</span>
+              </div>
+              <div>${esc(rma.aiReasoningSummary)}</div>
+              ${renderFraudSignalsHtml(rma.fraudSignals)}
+            </div>
+
+            <div class="rma-panel-foot">
+              <span class="copy-inline">
+                <span>Tracking <span class="mono">${esc(rma.trackingNumber || 'Pending')}</span></span>
+                ${renderCopyBtn(rma.trackingNumber, 'tracking number')}
+                <span>· Updated ${formatDateTime(rma.updatedAt)}</span>
+              </span>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                ${
+                  rma.status === 'APPROVED' || rma.status === 'AI_AUTO_APPROVED'
+                    ? `<button type="button" class="btn btn-primary btn-sm" data-mark-shipped="${esc(rma.id)}" data-rma-code="${esc(rma.rmaCode)}">Mark as Shipped</button>`
+                    : ''
+                }
+                ${
+                  rma.status === 'APPROVED' || rma.status === 'AI_AUTO_APPROVED' || rma.status === 'IN_TRANSIT'
+                    ? `<button type="button" class="btn btn-secondary btn-sm" data-carrier-webhook="${esc(rma.id)}" data-rma-code="${esc(rma.rmaCode)}">${rma.status === 'IN_TRANSIT' ? 'Simulate Dock Delivery' : 'Simulate Carrier Pickup'}</button>`
+                    : ''
+                }
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  data-download-slip="${esc(rma.id)}"
+                  data-rma-code="${esc(rma.rmaCode)}"
+                >
+                  Download QR Packing Slip
+                </button>
+              </div>
+            </div>
+          </article>
+        `;
+            })
+            .join('');
+
+    root.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Orders &amp; Returns</h1>
+        </div>
+        <div class="page-meta-inline">
+          <span class="wallet-pill is-light mono">Store Credit: ${formatMoney(state.walletBalance || 0)}</span>
+          <span>·</span>
+          <span class="tabular">${state.customerOrders.length} delivered orders</span>
+          <span>·</span>
+          <span class="tabular">${state.customerRmas.length} active RMAs</span>
+        </div>
+      </div>
+
+      ${
+        showOrders
+          ? `
+        <section class="section-block" id="section-customer-orders">
+          <div class="section-bar">
+            <h2 class="section-heading">Delivered orders</h2>
+            <span class="section-caption">Eligibility calculated against 30-day return window and SKU rules</span>
+          </div>
+          <div class="orders-stack">${ordersHtml}</div>
+        </section>
+      `
+          : ''
+      }
+
+      ${
+        showReturns
+          ? `
+        <section class="section-block" id="section-customer-returns">
+          <div class="section-bar">
+            <h2 class="section-heading">Returns tracker</h2>
+            <span class="section-caption">Live authorization status and downloadable QR packing slips</span>
+          </div>
+          <div class="rma-stack">${rmasHtml}</div>
+        </section>
+      `
+          : ''
+      }
+    `;
+
+    root.querySelectorAll('[data-open-rma]').forEach((btn) => {
+      btn.addEventListener('click', () => openRmaModal(btn.dataset.orderId, btn.dataset.itemId));
+    });
+
+    root.querySelectorAll('[data-mark-shipped]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Updating...';
+        try {
+          await Api.markRmaShipped(btn.dataset.markShipped, {});
+          showToast(`${btn.dataset.rmaCode} marked IN_TRANSIT.`, 'success');
+          await loadCustomerPortal();
+        } catch {
+          btn.disabled = false;
+          btn.textContent = 'Mark as Shipped';
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-carrier-webhook]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Syncing carrier...';
+        try {
+          const updated = await Api.simulateCarrierWebhook(btn.dataset.carrierWebhook);
+          showToast(`${btn.dataset.rmaCode} carrier webhook -> ${humanStatus(updated.status)}`, 'success');
+          await loadCustomerPortal();
+        } catch {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-download-slip]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Generating PDF...';
+        try {
+          const filename = await Api.downloadPackingSlip(btn.dataset.downloadSlip, btn.dataset.rmaCode);
+          showToast(`Downloaded ${filename}`, 'success');
+        } catch {
+          // handled centrally
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
+    });
+  }
+
+  function openRmaModal(orderId, itemId) {
+    const order = state.customerOrders.find((o) => o.id === orderId);
+    const item = order && order.orderItems.find((i) => i.id === itemId);
+    if (!order || !item) return;
+
+    state.selectedPhotoFile = null;
+    document.getElementById('rma-order-id').value = order.id;
+    document.getElementById('rma-item-id').value = item.id;
+    document.getElementById('rma-modal-item-summary').textContent = `${item.productName}${item.variantName ? ` (${item.variantName})` : ''} · ${item.sku} · ${formatMoney(item.unitPrice)} · ${order.orderNumber}`;
+
+    const exchangeWrap = document.getElementById('rma-exchange-wrap');
+    const exchangeSelect = document.getElementById('rma-exchange-variant');
+    if (exchangeWrap && exchangeSelect) {
+      const prod = (state.shopProducts || []).find((p) => p.id === item.productId || p.sku === item.sku);
+      const variants = prod && Array.isArray(prod.variants) ? prod.variants : [];
+      exchangeSelect.innerHTML = '';
+      const sameOpt = document.createElement('option');
+      sameOpt.value = item.variantName || 'Same Variant Replacement';
+      sameOpt.textContent = `Same Variant (${item.variantName || 'Standard Replacement'})`;
+      exchangeSelect.appendChild(sameOpt);
+      variants.forEach((v) => {
+        const label = `${v.name} · ${v.storage}`;
+        if (label !== item.variantName) {
+          const opt = document.createElement('option');
+          opt.value = label;
+          opt.textContent = `Swap to ${label} (${v.stock} in stock)`;
+          if (v.stock <= 0) opt.disabled = true;
+          exchangeSelect.appendChild(opt);
+        }
+      });
+      exchangeWrap.hidden = true;
+    }
+
+    const qtySelect = document.getElementById('rma-quantity');
+    qtySelect.innerHTML = '';
+    for (let i = 1; i <= Math.max(1, item.remainingQuantity); i += 1) {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `${i} unit${i > 1 ? 's' : ''} (${formatMoney(i * item.unitPrice)})`;
+      qtySelect.appendChild(opt);
+    }
+
+    document.getElementById('rma-reason-code').value = 'DAMAGED_IN_TRANSIT';
+    const resSelect = document.getElementById('rma-resolution');
+    if (resSelect) resSelect.value = 'FULL_REFUND';
+    document.getElementById('rma-customer-notes').value = '';
+    resetPhotoDropzone();
+
+    const previewEl = document.getElementById('rma-policy-preview');
+    let simTimer = null;
+    async function updateRmaPolicyPreview() {
+      if (!previewEl) return;
+      const qty = Math.max(1, Number(qtySelect.value || 1));
+      const reason = document.getElementById('rma-reason-code').value;
+      const preferredResolution = resSelect ? resSelect.value : 'FULL_REFUND';
+      if (exchangeWrap) {
+        exchangeWrap.hidden = preferredResolution !== 'REPLACEMENT';
+      }
+
+      const photoHint = document.getElementById('rma-photo-hint');
+      const dropzoneEl = document.getElementById('rma-dropzone');
+      if (photoHint) {
+        if (reason === 'DAMAGED_IN_TRANSIT') {
+          photoHint.className = 'label-required';
+          photoHint.textContent = '(required for transit damage · JPEG/PNG/WEBP up to 5 MB)';
+        } else {
+          photoHint.className = 'label-optional';
+          photoHint.textContent = '(optional, JPEG/PNG/WEBP up to 5 MB)';
+          if (dropzoneEl) dropzoneEl.classList.remove('is-invalid');
+        }
+      }
+
+      try {
+        const sim = await Api.simulateCustomerRma({
+          orderId: order.id,
+          orderItemId: item.id,
+          quantity: qty,
+          reasonCode: reason,
+          preferredResolution,
+          hasPhoto: Boolean(state.selectedPhotoFile),
+        });
+
+        const fastTrackTag = sim.fastTrackEligible
+          ? '<span style="color:#047857;font-weight:600;">Instant AI Fast-Track Eligible</span>'
+          : `<span style="color:#B45309;font-weight:600;">${esc(sim.escalationReason || 'Routes to Support Review')}</span>`;
+        const retentionNudge =
+          preferredResolution !== 'STORE_CREDIT' && sim.retentionOffer && sim.retentionOffer.totalGainOverCash > 0
+            ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border-subtle);font-size:11.5px;color:#047857;">
+                 Tip: Switch to <strong>Instant Store Credit</strong> to receive <strong>${formatMoney(sim.retentionOffer.storeCreditPayout)}</strong> (+${formatMoney(sim.retentionOffer.totalGainOverCash)} bonus &amp; fee waiver).
+               </div>`
+            : '';
+
+        previewEl.innerHTML = `
+          <div style="width:100%;">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+              <div class="policy-preview-left">
+                <span class="policy-preview-title">Live Policy &amp; Payout Simulator</span>
+                <span class="policy-preview-sub">${fastTrackTag}</span>
+                <span class="policy-preview-sub" style="margin-top:2px;">${esc((sim.matchedPolicies && sim.matchedPolicies[0]) || '')}</span>
+              </div>
+              <div class="policy-preview-right">
+                <div class="policy-preview-amt">${formatMoney(sim.finalPayout)}</div>
+                <div class="policy-preview-sub mono">${
+                  sim.bonusCredit > 0
+                    ? `+${formatMoney(sim.bonusCredit)} bonus · ₹0 fee`
+                    : sim.restockingFee > 0
+                      ? `Fee ${formatMoney(sim.restockingFee)}`
+                      : '₹0.00 fee'
+                }</div>
+              </div>
+            </div>
+            ${retentionNudge}
+          </div>
+        `;
+      } catch {
+        // Ignore transient simulation failures
+      }
+    }
+
+    const scheduleSim = () => {
+      if (simTimer) window.clearTimeout(simTimer);
+      simTimer = window.setTimeout(updateRmaPolicyPreview, 120);
+    };
+    state.refreshRmaSimulator = scheduleSim;
+    qtySelect.onchange = scheduleSim;
+    document.getElementById('rma-reason-code').onchange = scheduleSim;
+    if (resSelect) resSelect.onchange = scheduleSim;
+    updateRmaPolicyPreview();
+
+    document.getElementById('rma-triage-loader').hidden = true;
+    document.getElementById('rma-triage-result').hidden = true;
+    document.getElementById('rma-modal-actions').hidden = false;
+    document.getElementById('btn-submit-rma').disabled = false;
+    document.getElementById('rma-modal-backdrop').hidden = false;
+    document.getElementById('rma-customer-notes').focus();
+  }
+
+  function closeRmaModal() {
+    document.getElementById('rma-modal-backdrop').hidden = true;
+    state.selectedPhotoFile = null;
+  }
+
+  function resetPhotoDropzone() {
+    state.selectedPhotoFile = null;
+    const input = document.getElementById('rma-photo-input');
+    if (input) input.value = '';
+    const dropzoneEl = document.getElementById('rma-dropzone');
+    if (dropzoneEl) dropzoneEl.classList.remove('is-invalid');
+    document.getElementById('rma-dropzone-prompt').hidden = false;
+    document.getElementById('rma-dropzone-preview').hidden = true;
+    document.getElementById('rma-preview-img').src =
+      "data:image/svg+xml;charset=UTF-8,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'1'%20height%3D'1'%2F%3E";
+    if (typeof state.refreshRmaSimulator === 'function') state.refreshRmaSimulator();
+  }
+
+  function handleSelectedPhoto(file) {
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      showToast('Select a JPEG, PNG, or WEBP image file.', 'warning');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('Image must be 5 MB or smaller.', 'warning');
+      return;
+    }
+    state.selectedPhotoFile = file;
+    if (typeof state.refreshRmaSimulator === 'function') state.refreshRmaSimulator();
+    const dropzoneEl = document.getElementById('rma-dropzone');
+    if (dropzoneEl) dropzoneEl.classList.remove('is-invalid');
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      document.getElementById('rma-preview-img').src = ev.target.result;
+      document.getElementById('rma-preview-filename').textContent = `${file.name} (${Math.round(file.size / 1024)} KB)`;
+      document.getElementById('rma-dropzone-prompt').hidden = true;
+      document.getElementById('rma-dropzone-preview').hidden = false;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function submitReturnRequest(event) {
+    event.preventDefault();
+    const orderId = document.getElementById('rma-order-id').value;
+    const orderItemId = document.getElementById('rma-item-id').value;
+    const quantity = document.getElementById('rma-quantity').value;
+    const reasonCode = document.getElementById('rma-reason-code').value;
+    const preferredResolution = document.getElementById('rma-resolution')?.value || 'FULL_REFUND';
+    const exchangeVariant = document.getElementById('rma-exchange-variant')?.value || '';
+    const customerNotes = document.getElementById('rma-customer-notes').value.trim();
+
+    if (!customerNotes) {
+      showToast('Enter return details before submitting.', 'warning');
+      document.getElementById('rma-customer-notes').focus();
+      return;
+    }
+
+    if (reasonCode === 'DAMAGED_IN_TRANSIT' && !state.selectedPhotoFile) {
+      const dropzoneEl = document.getElementById('rma-dropzone');
+      if (dropzoneEl) {
+        dropzoneEl.classList.add('is-invalid');
+        dropzoneEl.focus();
+      }
+      showToast('Photo proof is required for Damaged in Transit claims under Policy §2.1.', 'warning');
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append('orderId', orderId);
+    formData.append('orderItemId', orderItemId);
+    formData.append('quantity', quantity);
+    formData.append('reasonCode', reasonCode);
+    formData.append('preferredResolution', preferredResolution);
+    if (preferredResolution === 'REPLACEMENT' && exchangeVariant) {
+      formData.append('exchangeVariant', exchangeVariant);
+    }
+    formData.append('customerNotes', customerNotes);
+    if (state.selectedPhotoFile) formData.append('proofImage', state.selectedPhotoFile);
+
+    const loader = document.getElementById('rma-triage-loader');
+    const submitBtn = document.getElementById('btn-submit-rma');
+    const resultEl = document.getElementById('rma-triage-result');
+
+    loader.hidden = false;
+    resultEl.hidden = true;
+    submitBtn.disabled = true;
+
+    try {
+      const created = await Api.createCustomerRma(formData);
+      loader.hidden = true;
+      resultEl.hidden = false;
+      resultEl.innerHTML = `
+        <div class="rma-title-line" style="margin-bottom:6px;">
+          <span class="rma-code">${esc(created.rmaCode)}</span>
+          ${renderStatusInline(created.status)}
+          <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${created.visionConfidenceScore}% confidence</span>
+        </div>
+        <p style="margin:0 0 8px;font-size:12.5px;color:var(--ink-secondary);">${esc(created.aiReasoningSummary)}</p>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span class="mono" style="font-size:12px;">Refund ${formatMoney(created.refundAmount)} · Fee ${formatMoney(created.restockingFee)}</span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-done-rma-modal">View in tracker</button>
+        </div>
+      `;
+      document.getElementById('rma-modal-actions').hidden = true;
+      document.getElementById('btn-done-rma-modal').addEventListener('click', () => {
+        closeRmaModal();
+        const tracker = document.getElementById('section-customer-returns');
+        if (tracker) tracker.scrollIntoView({ behavior: 'smooth' });
+      });
+
+      showToast(`Created ${created.rmaCode} (${humanStatus(created.status)})`, 'success');
+      await loadCustomerPortal();
+    } catch {
+      loader.hidden = true;
+      submitBtn.disabled = false;
+    }
+  }
+
+  // ============================================================================
+  // PORTAL B: SUPPORT AGENT / ADMIN PORTAL
+  // ============================================================================
+
+  async function loadAdminPortal() {
+    try {
+      const [analytics, queue] = await Promise.all([
+        Api.getAdminAnalytics(),
+        Api.getAdminQueue(state.adminFilter),
+      ]);
+      state.adminAnalytics = analytics;
+      state.adminQueue = Array.isArray(queue) ? queue : [];
+      updateShellChrome();
+      renderAdminPortal();
+    } catch {
+      document.getElementById('portal-root').innerHTML = `
+        <div class="empty-state">
+          <h3>Unable to load support queue</h3>
+          <p>Verify permissions or switch workspace in the sidebar.</p>
+        </div>
+      `;
+    }
+  }
+
+  async function applyAdminFilter(filterKey) {
+    state.adminFilter = filterKey;
+    state.adminSelectedIndex = -1;
+    const queue = await Api.getAdminQueue(state.adminFilter);
+    state.adminQueue = Array.isArray(queue) ? queue : [];
+    Charts.destroyCharts();
+    updateShellChrome();
+    renderAdminPortal();
+  }
+
+  function renderAdminPortal() {
+    const root = document.getElementById('portal-root');
+    const a = state.adminAnalytics || {
+      pendingReviewCount: 0,
+      aiAutoApprovalRate: 0,
+      totalRefundVolume: 0,
+      highRiskFraudCount: 0,
+      totalRmas: 0,
+    };
+
+    const filterTabs = [
+      { key: 'ALL', label: 'All RMAs' },
+      { key: 'PENDING_REVIEW', label: 'Pending Review' },
+      { key: 'AI_AUTO_APPROVED', label: 'AI Auto-Approved' },
+      { key: 'HIGH_RISK', label: 'High Risk' },
+    ];
+    const headerTitleMap = {
+      ALL: 'Returns Triage Queue',
+      PENDING_REVIEW: 'Pending Review Queue',
+      AI_AUTO_APPROVED: 'AI Auto-Approved Queue',
+      HIGH_RISK: 'High-Risk Fraud Alerts',
+    };
+    const isOverview = state.adminFilter === 'ALL';
+
+    root.innerHTML = `
+      <div class="page-header">
+        <h1 class="page-title">${esc(headerTitleMap[state.adminFilter] || 'Returns Triage Queue')}</h1>
+        <div class="page-meta-inline" style="gap:10px;">
+          ${renderAiEngineBadge()}
+          <span class="mono">${state.adminQueue.length} ${isOverview ? 'total' : 'matching'} RMAs</span>
+        </div>
+      </div>
+
+      ${
+        isOverview
+          ? `
+      <!-- Unified Executive KPI Strip -->
+      <section class="kpi-strip" aria-label="Executive KPIs">
+        <div class="kpi-cell">
+          <div class="kpi-label">Pending human review</div>
+          <div class="kpi-value tabular">${a.pendingReviewCount}</div>
+          <div class="kpi-sub">Awaiting agent decision</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">AI auto-approval rate</div>
+          <div class="kpi-value is-emerald tabular">${Number(a.aiAutoApprovalRate || 0).toFixed(1)}%</div>
+          <div class="kpi-sub">Straight-through triage</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Total refund volume</div>
+          <div class="kpi-value tabular">${formatMoney(a.totalRefundVolume)}</div>
+          <div class="kpi-sub">Excludes rejected claims</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">High-risk fraud alerts</div>
+          <div class="kpi-value is-crimson tabular">${a.highRiskFraudCount}</div>
+          <div class="kpi-sub">Fraud score &ge; 70</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Revenue retained</div>
+          <div class="kpi-value is-emerald tabular">${formatMoney(a.revenueRetained || 0)}</div>
+          <div class="kpi-sub">${Number(a.retentionRate || 0).toFixed(1)}% Store Credit / Exchange</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Circular ESG recovery</div>
+          <div class="kpi-value is-emerald tabular">${Number(a.esg?.ewasteDivertedKg || 0).toFixed(2)} kg</div>
+          <div class="kpi-sub">${formatMoney(a.esg?.recoveryValue || 0)} recovered (${Number(a.esg?.circularRecoveryRate || 0).toFixed(0)}%)</div>
+        </div>
+      </section>
+
+      <!-- Analytics Charts -->
+      <section class="charts-row" aria-label="Return Analytics Charts">
+        <div class="chart-panel">
+          <div class="chart-head">
+            <h2 class="chart-title">AI triage breakdown</h2>
+            <span class="chart-sub">Auto-approved · Pending · Rejected</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="chart-triage-breakdown" aria-label="AI Triage Breakdown Doughnut Chart"></canvas>
+          </div>
+        </div>
+        <div class="chart-panel">
+          <div class="chart-head">
+            <h2 class="chart-title">Returns by reason code</h2>
+            <span class="chart-sub">Volume by return driver</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="chart-reason-codes" aria-label="Returns by Reason Code Bar Chart"></canvas>
+          </div>
+        </div>
+      </section>
+      `
+          : ''
+      }
+
+      <!-- AI-Triaged Return Queue -->
+      <section class="surface" aria-label="AI-Triaged Return Queue">
+        <div class="table-toolbar">
+          <div class="filter-tabs" role="tablist" aria-label="Queue Filters">
+            ${filterTabs
+              .map(
+                (t) => `
+              <button
+                type="button"
+                role="tab"
+                aria-selected="${state.adminFilter === t.key ? 'true' : 'false'}"
+                class="filter-tab ${state.adminFilter === t.key ? 'active' : ''}"
+                data-queue-filter="${t.key}"
+              >
+                ${esc(t.label)}
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+          <div class="table-toolbar-right">
+            <input
+              type="search"
+              class="search-input"
+              id="admin-queue-search"
+              placeholder="Filter by RMA, customer, SKU..."
+              value="${esc(state.adminSearch)}"
+              aria-label="Search RMA queue"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-density" title="Toggle table row density">
+              ${state.adminCompact ? 'Comfortable rows' : 'Compact rows'}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-csv" title="Export visible queue as CSV">
+              Export CSV
+            </button>
+          </div>
+        </div>
+        <div class="table-scroll" id="admin-queue-table-wrap"></div>
+      </section>
+    `;
+
+    if (isOverview) Charts.renderAdminCharts(a);
+    renderAdminQueueTable();
+
+    root.querySelectorAll('[data-queue-filter]').forEach((tab) => {
+      tab.addEventListener('click', () => applyAdminFilter(tab.dataset.queueFilter));
+    });
+
+    document.getElementById('admin-queue-search').addEventListener('input', (e) => {
+      state.adminSearch = e.target.value;
+      state.adminSelectedIndex = -1;
+      renderAdminQueueTable();
+    });
+
+    document.getElementById('btn-toggle-density').addEventListener('click', (e) => {
+      state.adminCompact = !state.adminCompact;
+      e.currentTarget.textContent = state.adminCompact ? 'Comfortable rows' : 'Compact rows';
+      renderAdminQueueTable();
+    });
+
+    document.getElementById('btn-export-csv').addEventListener('click', exportAdminQueueCsv);
+  }
+
+  function getFilteredSortedAdminRows() {
+    const query = state.adminSearch.trim().toLowerCase();
+    const filtered = state.adminQueue.filter((r) => {
+      if (!query) return true;
+      return (
+        r.rmaCode.toLowerCase().includes(query) ||
+        r.customerName.toLowerCase().includes(query) ||
+        r.productName.toLowerCase().includes(query) ||
+        r.sku.toLowerCase().includes(query)
+      );
+    });
+
+    const dir = state.adminSortDir === 'asc' ? 1 : -1;
+    const key = state.adminSortKey;
+
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      if (key === 'amount') {
+        cmp = Number(a.refundAmount || 0) - Number(b.refundAmount || 0);
+      } else if (key === 'vision') {
+        cmp = Number(a.visionConfidenceScore || 0) - Number(b.visionConfidenceScore || 0);
+      } else if (key === 'fraud') {
+        cmp = Number(a.fraudRiskScore || 0) - Number(b.fraudRiskScore || 0);
+      } else if (key === 'status') {
+        cmp = String(a.status).localeCompare(String(b.status));
+      } else {
+        cmp = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      }
+      return cmp * dir;
+    });
+  }
+
+  function exportAdminQueueCsv() {
+    const rows = getFilteredSortedAdminRows();
+    if (rows.length === 0) {
+      showToast('No rows available to export.', 'warning');
+      return;
+    }
+    const headers = [
+      'RMA Code',
+      'Order Number',
+      'Customer',
+      'Product',
+      'SKU',
+      'Qty',
+      'Refund INR',
+      'Restocking Fee INR',
+      'Status',
+      'AI Action',
+      'Vision Confidence %',
+      'Fraud Risk',
+      'Tracking Number',
+      'Created At',
+    ];
+    const csvCell = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const lines = [
+      headers.map(csvCell).join(','),
+      ...rows.map((r) =>
+        [
+          r.rmaCode,
+          r.orderNumber,
+          r.customerName,
+          r.productName,
+          r.sku,
+          r.quantity,
+          Number(r.refundAmount || 0).toFixed(2),
+          Number(r.restockingFee || 0).toFixed(2),
+          r.status,
+          r.aiRecommendedAction,
+          r.visionConfidenceScore,
+          r.fraudRiskScore,
+          r.trackingNumber,
+          r.createdAt,
+        ]
+          .map(csvCell)
+          .join(',')
+      ),
+    ];
+
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `intellireturn-queue-${state.adminFilter.toLowerCase()}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${rows.length} RMAs to CSV`, 'success');
+  }
+
+  function sortIndicator(colKey) {
+    if (state.adminSortKey !== colKey) return '';
+    return `<span class="sort-ind" aria-hidden="true">${state.adminSortDir === 'asc' ? '↑' : '↓'}</span>`;
+  }
+
+  function renderAdminQueueTable() {
+    const wrap = document.getElementById('admin-queue-table-wrap');
+    if (!wrap) return;
+
+    const rows = getFilteredSortedAdminRows();
+
+    if (rows.length === 0) {
+      wrap.innerHTML = `<div style="padding:36px;text-align:center;color:var(--ink-muted);">No RMAs match the active filter.</div>`;
+      return;
+    }
+
+    if (state.adminSelectedIndex >= rows.length) {
+      state.adminSelectedIndex = rows.length - 1;
+    }
+
+    wrap.innerHTML = `
+      <table class="data-table ${state.adminCompact ? 'is-compact' : ''}">
+        <thead>
+          <tr>
+            <th>RMA Code</th>
+            <th>Customer &amp; Product</th>
+            <th class="num sortable" data-sort="amount">Amount ${sortIndicator('amount')}</th>
+            <th class="sortable" data-sort="status">Status ${sortIndicator('status')}</th>
+            <th>AI Action</th>
+            <th class="num sortable" data-sort="vision">Vision ${sortIndicator('vision')}</th>
+            <th class="sortable" data-sort="fraud">Fraud Risk ${sortIndicator('fraud')}</th>
+            <th class="num"></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((r, idx) => {
+              const pendingAge = formatPendingAge(r);
+              return `
+            <tr data-inspect-rma="${esc(r.id)}" data-row-idx="${idx}" class="${idx === state.adminSelectedIndex ? 'kb-selected' : ''}">
+              <td class="mono" style="font-weight:600;">
+                <span class="copy-inline">
+                  <span>${esc(r.rmaCode)}</span>
+                  ${renderCopyBtn(r.rmaCode, 'RMA code')}
+                </span>
+              </td>
+              <td>
+                <span class="cell-main">${esc(r.customerName)}</span>
+                <span class="cell-sub">${esc(r.productName)} · <span class="mono sku-token">${esc(r.sku)}</span></span>
+              </td>
+              <td class="num mono" style="font-weight:600;">${formatMoney(r.refundAmount)}</td>
+              <td>
+                ${renderStatusInline(r.status)}
+                ${pendingAge ? `<span class="cell-sub sla-age">${esc(pendingAge)}</span>` : ''}
+              </td>
+              <td>${renderRecommendedAction(r.aiRecommendedAction)}</td>
+              <td class="num mono">${r.visionConfidenceScore}%</td>
+              <td>${renderFraudScore(r.fraudRiskScore)}</td>
+              <td class="num">
+                <button type="button" class="btn btn-secondary btn-sm" data-inspect-btn="${esc(r.id)}" aria-label="Inspect ${esc(r.rmaCode)}">
+                  Review
+                </button>
+              </td>
+            </tr>
+          `;
+            })
+            .join('')}
+        </tbody>
+      </table>
+    `;
+
+    wrap.querySelectorAll('th[data-sort]').forEach((th) => {
+      th.addEventListener('click', () => {
+        const key = th.dataset.sort;
+        if (state.adminSortKey === key) {
+          state.adminSortDir = state.adminSortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          state.adminSortKey = key;
+          state.adminSortDir = key === 'status' ? 'asc' : 'desc';
+        }
+        renderAdminQueueTable();
+      });
+    });
+
+    wrap.querySelectorAll('tr[data-inspect-rma]').forEach((tr) => {
+      tr.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        state.adminSelectedIndex = Number(tr.dataset.rowIdx);
+        openInspectionDrawer(tr.dataset.inspectRma);
+      });
+    });
+
+    wrap.querySelectorAll('[data-inspect-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => openInspectionDrawer(btn.dataset.inspectBtn));
+    });
+  }
+
+  async function openInspectionDrawer(rmaId) {
+    const backdrop = document.getElementById('inspection-drawer-backdrop');
+    const body = document.getElementById('drawer-body');
+    backdrop.hidden = false;
+    body.innerHTML = `<div class="skeleton-block"></div><div class="skeleton-block"></div>`;
+
+    try {
+      const rma = await Api.getAdminRmaDetail(rmaId);
+      state.activeDrawerRma = rma;
+      renderInspectionDrawer(rma);
+    } catch {
+      closeInspectionDrawer();
+    }
+  }
+
+  function closeInspectionDrawer() {
+    document.getElementById('inspection-drawer-backdrop').hidden = true;
+    state.activeDrawerRma = null;
+  }
+
+  function renderInspectionDrawer(rma) {
+    document.getElementById('drawer-rma-title').innerHTML = `
+      <span class="copy-inline">
+        <span>${esc(rma.rmaCode)}</span>
+        ${renderCopyBtn(rma.rmaCode, 'RMA code')}
+      </span>
+    `;
+    document.getElementById('drawer-rma-meta').textContent = `${rma.customerName} · ${rma.customerEmail} · ${rma.orderNumber}`;
+
+    const gross = Number((rma.unitPrice * rma.quantity).toFixed(2));
+    const canDecide = ['PENDING_REVIEW', 'REQUESTED', 'AI_AUTO_APPROVED', 'APPROVED'].includes(rma.status);
+
+    const clausesHtml =
+      (rma.citedPolicyClauses || []).length > 0
+        ? `<ul class="policy-list">${rma.citedPolicyClauses.map((c) => `<li class="policy-item">${esc(c)}</li>`).join('')}</ul>`
+        : `<p class="section-caption">No policy clauses cited.</p>`;
+
+    const auditHtml = (rma.auditLogs || [])
+      .map(
+        (log) => `
+      <li class="audit-row">
+        <span class="audit-dot" aria-hidden="true"></span>
+        <div>
+          <div class="audit-head">
+            <span class="audit-state">${log.fromStatus ? `${esc(log.fromStatus)} → ` : ''}${esc(log.toStatus)}</span>
+            <span class="audit-time">${formatDateTime(log.timestamp)}</span>
+          </div>
+          <div class="audit-actor">${esc(log.actorType)} · ${esc(log.actorName)}</div>
+          <p class="audit-msg">${esc(log.remarks)}</p>
+        </div>
+      </li>
+    `
+      )
+      .join('');
+
+    const body = document.getElementById('drawer-body');
+    body.innerHTML = `
+      <div class="rma-title-line">
+        ${renderStatusInline(rma.status)}
+        <span style="color:var(--ink-faint);">·</span>
+        ${renderRecommendedAction(rma.aiRecommendedAction)}
+        <span style="color:var(--ink-faint);">·</span>
+        ${renderFraudScore(rma.fraudRiskScore)}
+      </div>
+
+      <!-- Side-by-Side Evidence -->
+      <section class="drawer-section">
+        <h3 class="drawer-heading">Visual evidence comparison</h3>
+        <div class="evidence-grid">
+          <div class="evidence-card">
+            <div
+              class="evidence-frame ${safeImageUrl(rma.proofImageUrl) ? 'is-zoomable' : ''}"
+              ${safeImageUrl(rma.proofImageUrl) ? `data-lightbox-src="${esc(rma.proofImageUrl)}" data-lightbox-title="Customer Proof · ${esc(rma.rmaCode)}" data-lightbox-sub="${esc(humanReason(rma.reasonCode))}" tabindex="0" role="button" aria-label="Zoom customer proof photo"` : ''}
+            >
+              ${renderResilientImg(rma.proofImageUrl, `Customer proof for ${rma.rmaCode}`, 'No proof photo')}
+              ${safeImageUrl(rma.proofImageUrl) ? '<span class="evidence-zoom-hint">Inspect full-res</span>' : ''}
+            </div>
+            <div class="evidence-caption">
+              <strong>Customer proof (${esc(humanReason(rma.reasonCode))})</strong>
+              <span>"${esc(rma.customerNotes)}"</span>
+            </div>
+          </div>
+          <div class="evidence-card">
+            <div
+              class="evidence-frame ${safeImageUrl(rma.referenceImageUrl) ? 'is-zoomable' : ''}"
+              ${safeImageUrl(rma.referenceImageUrl) ? `data-lightbox-src="${esc(rma.referenceImageUrl)}" data-lightbox-title="Catalog Reference · ${esc(rma.sku)}" data-lightbox-sub="${esc(rma.productName)}" tabindex="0" role="button" aria-label="Zoom catalog reference photo"` : ''}
+            >
+              ${renderResilientImg(rma.referenceImageUrl, `Catalog reference for ${rma.productName}`, rma.sku)}
+              ${safeImageUrl(rma.referenceImageUrl) ? '<span class="evidence-zoom-hint">Inspect full-res</span>' : ''}
+            </div>
+            <div class="evidence-caption">
+              <strong>Catalog reference · <span class="mono sku-token">${esc(rma.sku)}</span></strong>
+              <span>${esc(rma.productName)} · Qty ${rma.quantity} @ ${formatMoney(rma.unitPrice)}</span>
+            </div>
+          </div>
+          ${
+            rma.warehouseInspection && rma.warehouseInspection.unboxingImageUrl
+              ? `
+          <div class="evidence-card">
+            <div
+              class="evidence-frame is-zoomable"
+              data-lightbox-src="${esc(rma.warehouseInspection.unboxingImageUrl)}"
+              data-lightbox-title="Dock Unboxing · ${esc(rma.rmaCode)}"
+              data-lightbox-sub="${esc(rma.warehouseInspection.conditionGrade)}"
+              tabindex="0"
+              role="button"
+              aria-label="Zoom warehouse unboxing photo"
+            >
+              ${renderResilientImg(rma.warehouseInspection.unboxingImageUrl, `Warehouse unboxing for ${rma.rmaCode}`, 'Unboxing')}
+              <span class="evidence-zoom-hint">Inspect full-res</span>
+            </div>
+            <div class="evidence-caption">
+              <strong>Dock unboxing (${esc(rma.warehouseInspection.conditionGrade)})</strong>
+              <span>${esc(rma.warehouseInspection.inspectorNotes)}</span>
+            </div>
+          </div>
+          `
+              : ''
+          }
+        </div>
+      </section>
+
+      <!-- Multimodal AI Assessment -->
+      <section class="drawer-section">
+        <h3 class="drawer-heading">Multimodal AI assessment &amp; policy RAG</h3>
+        <div class="metrics-inline-grid">
+          <div class="metric-mini">
+            <span class="metric-mini-label">Damage detected</span>
+            <span class="metric-mini-val">${rma.visionDamageDetected ? 'Yes' : 'No'}</span>
+          </div>
+          <div class="metric-mini">
+            <span class="metric-mini-label">Vision confidence</span>
+            <span class="metric-mini-val">${rma.visionConfidenceScore}%</span>
+          </div>
+          <div class="metric-mini">
+            <span class="metric-mini-label">Fraud risk score</span>
+            <span class="metric-mini-val">${rma.fraudRiskScore} / 100</span>
+          </div>
+        </div>
+        <p style="margin:0 0 8px;font-size:12.5px;color:var(--ink-secondary);"><strong style="color:var(--ink-primary);">Vision findings:</strong> ${esc(rma.visionFindings)}</p>
+        <p style="margin:0 0 10px;font-size:12.5px;color:var(--ink-secondary);"><strong style="color:var(--ink-primary);">Summary:</strong> ${esc(rma.aiReasoningSummary)}</p>
+        ${
+          Array.isArray(rma.fraudSignals) && rma.fraudSignals.length > 0
+            ? `<div style="margin-bottom:10px;"><div style="font-size:11.5px;font-weight:600;color:var(--ink-primary);margin-bottom:4px;">Explainable Fraud &amp; Risk Signals</div>${renderFraudSignalsHtml(rma.fraudSignals)}</div>`
+            : ''
+        }
+        <div style="font-size:11.5px;font-weight:600;color:var(--ink-primary);">Cited policy clauses</div>
+        ${clausesHtml}
+      </section>
+
+      <!-- Human-in-the-Loop Decision Controls -->
+      <section class="drawer-section">
+        <h3 class="drawer-heading">Agent decision</h3>
+        ${
+          !canDecide
+            ? `<p class="section-caption" style="margin:0 0 10px;">Status is <span class="mono">${esc(rma.status)}</span>. Submitting tests the HTTP 409 state transition guard.</p>`
+            : ''
+        }
+        <form id="admin-decision-form" class="form-stack">
+          <div class="choice-grid-2">
+            <label class="choice-card">
+              <input type="radio" name="decision" value="APPROVED" ${rma.aiRecommendedAction !== 'REJECT' ? 'checked' : ''} />
+              <span>Approve return</span>
+            </label>
+            <label class="choice-card">
+              <input type="radio" name="decision" value="REJECTED" ${rma.aiRecommendedAction === 'REJECT' ? 'checked' : ''} />
+              <span>Reject claim</span>
+            </label>
+          </div>
+
+          <div class="field-grid-2">
+            <div class="field">
+              <label for="decide-resolution">Resolution type</label>
+              <select id="decide-resolution" name="resolutionType">
+                <option value="FULL_REFUND" ${rma.resolutionType === 'FULL_REFUND' ? 'selected' : ''}>Full refund</option>
+                <option value="PARTIAL_REFUND" ${rma.resolutionType === 'PARTIAL_REFUND' ? 'selected' : ''}>Partial refund</option>
+                <option value="REPLACEMENT" ${rma.resolutionType === 'REPLACEMENT' ? 'selected' : ''}>Replacement</option>
+                <option value="STORE_CREDIT" ${rma.resolutionType === 'STORE_CREDIT' ? 'selected' : ''}>Store credit</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="decide-fee">Restocking fee (₹ of ${formatMoney(gross)})</label>
+              <input type="number" id="decide-fee" name="restockingFee" min="0" max="${gross}" step="0.01" value="${Number(rma.restockingFee || 0).toFixed(2)}" class="mono" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="decide-refund">Calculated net refund (₹)</label>
+            <input type="number" id="decide-refund" name="refundAmount" min="0" max="${gross}" step="0.01" value="${Number(rma.refundAmount || 0).toFixed(2)}" class="mono" readonly />
+            <span class="section-caption mono" id="decide-gst-split"></span>
+          </div>
+
+          <div class="field">
+            <label for="decide-remarks">Audit remarks</label>
+            <textarea id="decide-remarks" name="remarks" rows="2" placeholder="Note policy rationale or override justification..."></textarea>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" class="btn btn-secondary" id="btn-drawer-cancel">Close</button>
+            <button type="submit" class="btn btn-primary" id="btn-submit-decision">Commit decision</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Audit Trail Timeline -->
+      <section class="drawer-section">
+        <h3 class="drawer-heading">Audit trail (rma_audit_logs)</h3>
+        <ol class="audit-timeline">${auditHtml}</ol>
+      </section>
+    `;
+
+    const feeInput = document.getElementById('decide-fee');
+    const refundInput = document.getElementById('decide-refund');
+    const gstSplitEl = document.getElementById('decide-gst-split');
+    const decisionRadios = body.querySelectorAll('input[name="decision"]');
+
+    function recalcRefund() {
+      const selected = body.querySelector('input[name="decision"]:checked')?.value || 'APPROVED';
+      if (selected === 'REJECTED') {
+        refundInput.value = '0.00';
+        if (gstSplitEl) gstSplitEl.textContent = 'Claim rejected · ₹0.00 credit memo';
+        return;
+      }
+      const fee = Math.max(0, Math.min(gross, Number(feeInput.value || 0)));
+      const net = Math.max(0, gross - fee);
+      refundInput.value = net.toFixed(2);
+      if (gstSplitEl) {
+        const split = getGstBreakdown(net);
+        gstSplitEl.textContent = `Incl. 18% GST · Base ${formatMoney(split.base)} + Tax ${formatMoney(split.gst)}`;
+      }
+    }
+
+    feeInput.addEventListener('input', recalcRefund);
+    decisionRadios.forEach((r) => r.addEventListener('change', recalcRefund));
+    recalcRefund();
+
+    document.getElementById('btn-drawer-cancel').addEventListener('click', closeInspectionDrawer);
+    document.getElementById('admin-decision-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const decision = body.querySelector('input[name="decision"]:checked')?.value || 'APPROVED';
+      const resolutionType = document.getElementById('decide-resolution').value;
+      const restockingFee = Number(feeInput.value || 0);
+      const refundAmount = Number(refundInput.value || 0);
+      const remarks = document.getElementById('decide-remarks').value.trim();
+
+      const submitBtn = document.getElementById('btn-submit-decision');
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Saving...';
+
+      try {
+        const updated = await Api.decideAdminRma(rma.id, {
+          decision,
+          resolutionType,
+          restockingFee,
+          refundAmount,
+          remarks,
+        });
+        state.activeDrawerRma = updated;
+        showToast(`${updated.rmaCode} updated to ${humanStatus(updated.status)}`, 'success');
+        renderInspectionDrawer(updated);
+        await loadAdminPortal();
+      } catch {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Commit decision';
+      }
+    });
+  }
+
+  // ============================================================================
+  // PORTAL C: WAREHOUSE OPERATIONS PORTAL
+  // ============================================================================
+
+  async function loadWarehousePortal() {
+    try {
+      const inbound = await Api.getWarehouseInboundList();
+      state.warehouseInbound = Array.isArray(inbound) ? inbound : [];
+      updateShellChrome();
+      renderWarehousePortal();
+    } catch {
+      document.getElementById('portal-root').innerHTML = `
+        <div class="empty-state">
+          <h3>Unable to load warehouse portal</h3>
+          <p>Switch to Warehouse Ops in the sidebar to access dock receiving.</p>
+        </div>
+      `;
+    }
+  }
+
+  function renderWarehousePortal() {
+    const root = document.getElementById('portal-root');
+    const chipsHtml =
+      state.warehouseInbound.length > 0
+        ? state.warehouseInbound
+            .map(
+              (item) => `
+          <button type="button" class="inbound-btn" data-scan-chip="${esc(item.rmaCode)}">
+            <span>${esc(item.rmaCode)}</span>
+            <span class="inbound-btn-status">${esc(humanStatus(item.status))}</span>
+          </button>
+        `
+            )
+            .join('')
+        : `<span class="inbound-label">No pending inbound packages.</span>`;
+
+    root.innerHTML = `
+      <div class="page-header">
+        <h1 class="page-title">Dock Receiving &amp; Inspection</h1>
+        <div class="page-meta-inline" style="gap:10px;">
+          ${renderAiEngineBadge()}
+          <span class="mono">Whitefield Logistics Park, Bengaluru · Gate 4B</span>
+        </div>
+      </div>
+
+      <!-- Barcode / RMA Scanner Bar -->
+      <section class="scanner-bar" aria-label="Dock Barcode Scanner">
+        <form id="warehouse-lookup-form" class="scanner-form">
+          <div class="scanner-input-wrap">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+            <input
+              type="text"
+              id="warehouse-scan-input"
+              class="scanner-input"
+              placeholder="Scan QR or enter RMA-2026-XXXXX"
+              value="${esc(state.warehouseScanned ? state.warehouseScanned.rmaCode : '')}"
+              autocomplete="off"
+              aria-label="Scan QR or Enter RMA code"
+            />
+          </div>
+          <button type="submit" class="btn btn-primary" id="btn-warehouse-lookup">Lookup package</button>
+        </form>
+        <div class="inbound-row">
+          <span class="inbound-label">Inbound queue:</span>
+          ${chipsHtml}
+        </div>
+      </section>
+
+      <div id="warehouse-workstation-slot"></div>
+    `;
+
+    const scanInput = document.getElementById('warehouse-scan-input');
+    if (scanInput && !state.warehouseScanned) scanInput.focus();
+
+    document.getElementById('warehouse-lookup-form').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const code = scanInput.value.trim();
+      if (!code) {
+        showToast('Scan or enter an RMA code (e.g. RMA-2026-84920).', 'warning');
+        return;
+      }
+      lookupWarehouseCode(code);
+    });
+
+    root.querySelectorAll('[data-scan-chip]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const code = chip.dataset.scanChip;
+        scanInput.value = code;
+        lookupWarehouseCode(code);
+      });
+    });
+
+    renderWarehouseWorkstation();
+  }
+
+  async function lookupWarehouseCode(code) {
+    const slot = document.getElementById('warehouse-workstation-slot');
+    if (slot) slot.innerHTML = `<div class="skeleton-block"></div>`;
+
+    state.warehouseAiSuggestion = null;
+    state.warehouseLastConfirm = null;
+
+    try {
+      const data = await Api.lookupWarehouseRma(code);
+      state.warehouseScanned = data.rma;
+      state.warehouseInventory = data.inventory;
+      renderWarehouseWorkstation();
+    } catch {
+      state.warehouseScanned = null;
+      state.warehouseInventory = null;
+      renderWarehouseWorkstation();
+    }
+  }
+
+  function renderWarehouseWorkstation() {
+    const slot = document.getElementById('warehouse-workstation-slot');
+    if (!slot) return;
+
+    const rma = state.warehouseScanned;
+    const inv = state.warehouseInventory;
+
+    if (!rma) {
+      slot.innerHTML = `
+        <div class="empty-state">
+          <h3>Ready for dock scan</h3>
+          <p>Scan an inbound QR packing slip or select an active RMA above to open the receiving workstation.</p>
+        </div>
+      `;
+      return;
+    }
+
+    const canReceive = ['APPROVED', 'AI_AUTO_APPROVED', 'IN_TRANSIT'].includes(rma.status);
+    const canInspect = ['RECEIVED', 'INSPECTED'].includes(rma.status);
+    const isResolved = rma.status === 'RESOLVED';
+
+    const confirmBannerHtml =
+      state.warehouseLastConfirm && state.warehouseLastConfirm.rmaCode === rma.rmaCode
+        ? `
+        <div class="inventory-confirm-banner" role="status">
+          <h3>Inspection committed atomically</h3>
+          <div style="font-size:12.5px;">
+            <span class="mono">${esc(rma.rmaCode)}</span> resolved ·
+            <span class="mono">${esc(rma.sku)}</span> inventory updated (<strong class="mono">${esc(state.warehouseLastConfirm.deltaLabel)}</strong>).
+          </div>
+        </div>
+      `
+        : '';
+
+    const copilotBoxHtml = state.warehouseAiSuggestion
+      ? `
+        <div class="copilot-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;">
+            <strong>Warehouse AI Co-Pilot</strong>
+            <span class="mono" style="font-size:11px;color:var(--ink-muted);">${state.warehouseAiSuggestion.confidence}% confidence</span>
+          </div>
+          <div style="margin-bottom:4px;">Suggested: <span class="mono">${esc(state.warehouseAiSuggestion.suggestedConditionGrade)}</span> → <span class="mono">${esc(state.warehouseAiSuggestion.suggestedDisposition)}</span></div>
+          <div style="margin-bottom:4px;color:var(--ink-secondary);"><strong>Vendor claim:</strong> ${esc(state.warehouseAiSuggestion.vendorClaimSummary)}</div>
+          <div style="font-size:11.5px;color:var(--ink-muted);">${esc(state.warehouseAiSuggestion.reasoning)}</div>
+        </div>
+      `
+      : '';
+
+    const suggestedGrade = state.warehouseAiSuggestion
+      ? state.warehouseAiSuggestion.suggestedConditionGrade
+      : rma.warehouseInspection?.conditionGrade || 'GRADE_B_OPEN_BOX';
+    const suggestedDisp = state.warehouseAiSuggestion
+      ? state.warehouseAiSuggestion.suggestedDisposition
+      : rma.warehouseInspection?.disposition || 'MOVE_TO_REFURB';
+
+    slot.innerHTML = `
+      ${confirmBannerHtml}
+      <div class="workstation-grid">
+        <!-- Left: Package Manifest & Live Inventory -->
+        <div class="surface surface-pad">
+          <div class="rma-title-line" style="margin-bottom:12px;">
+            <span class="copy-inline">
+              <span class="rma-code">${esc(rma.rmaCode)}</span>
+              ${renderCopyBtn(rma.rmaCode, 'RMA code')}
+            </span>
+            ${renderStatusInline(rma.status)}
+          </div>
+          <div class="wh-evidence-pair">
+            <div class="wh-evidence-slot">
+              <span class="wh-evidence-label">Customer proof</span>
+              <div
+                class="evidence-frame ${safeImageUrl(rma.proofImageUrl) ? 'is-zoomable' : ''}"
+                ${safeImageUrl(rma.proofImageUrl) ? `data-lightbox-src="${esc(rma.proofImageUrl)}" data-lightbox-title="Customer Proof · ${esc(rma.rmaCode)}" data-lightbox-sub="${esc(humanReason(rma.reasonCode))}" tabindex="0" role="button" aria-label="Zoom customer proof photo"` : ''}
+                style="border-radius:6px;border:1px solid var(--border-hairline);"
+              >
+                ${renderResilientImg(rma.proofImageUrl, `Customer proof for ${rma.rmaCode}`, 'No proof photo')}
+                ${safeImageUrl(rma.proofImageUrl) ? '<span class="evidence-zoom-hint">Inspect</span>' : ''}
+              </div>
+            </div>
+            <div class="wh-evidence-slot">
+              <span class="wh-evidence-label">Catalog reference</span>
+              <div
+                class="evidence-frame ${safeImageUrl(rma.referenceImageUrl) ? 'is-zoomable' : ''}"
+                ${safeImageUrl(rma.referenceImageUrl) ? `data-lightbox-src="${esc(rma.referenceImageUrl)}" data-lightbox-title="Manifest Reference · ${esc(rma.sku)}" data-lightbox-sub="${esc(rma.productName)}" tabindex="0" role="button" aria-label="Zoom product reference photo"` : ''}
+                style="border-radius:6px;border:1px solid var(--border-hairline);"
+              >
+                ${renderResilientImg(rma.referenceImageUrl, rma.productName, rma.sku)}
+                ${safeImageUrl(rma.referenceImageUrl) ? '<span class="evidence-zoom-hint">Inspect</span>' : ''}
+              </div>
+            </div>
+          </div>
+          <div style="font-size:14px;font-weight:600;color:var(--ink-primary);">${esc(rma.productName)}</div>
+          <div class="item-sub" style="margin-bottom:12px;">
+            <span class="mono sku-token">${esc(rma.sku)}</span>
+            <span>·</span>
+            <span>Qty ${rma.quantity}</span>
+          </div>
+          <div class="callout-subtle">
+            <strong style="display:block;color:var(--ink-primary);margin-bottom:2px;">Customer notes (${esc(humanReason(rma.reasonCode))})</strong>
+            ${esc(rma.customerNotes)}
+          </div>
+
+          <div class="inv-strip" aria-label="Live SKU Inventory Balances">
+            <div class="inv-cell">
+              <span class="inv-label">sellable_stock</span>
+              <span class="inv-val tabular" id="inv-sellable">${inv ? inv.sellable_stock : 0}</span>
+            </div>
+            <div class="inv-cell">
+              <span class="inv-label">refurb_stock</span>
+              <span class="inv-val tabular" id="inv-refurb">${inv ? inv.refurb_stock : 0}</span>
+            </div>
+            <div class="inv-cell">
+              <span class="inv-label">scrap_count</span>
+              <span class="inv-val tabular" id="inv-scrap">${inv ? inv.scrap_count : 0}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Step 1 Check-In & Step 2 Physical Inspection -->
+        <div class="surface surface-pad">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:16px;margin-bottom:18px;border-bottom:1px solid var(--border-hairline);flex-wrap:wrap;">
+            <div>
+              <h3 class="section-heading">1. Dock check-in</h3>
+              <div class="section-caption">Confirm physical arrival at Gate 4B before inspection.</div>
+            </div>
+            ${
+              canReceive
+                ? `<button type="button" class="btn btn-primary" id="btn-mark-received">Mark package received at dock</button>`
+                : renderStatusInline(rma.status)
+            }
+          </div>
+
+          <div>
+            <h3 class="section-heading" style="margin-bottom:2px;">2. Physical inspection &amp; inventory disposition</h3>
+            <div class="section-caption" style="margin-bottom:14px;">Grade unit condition, consult AI Co-Pilot, and update stock atomically.</div>
+
+            ${
+              isResolved && rma.warehouseInspection
+                ? `
+                <div class="callout-subtle">
+                  <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                    <strong style="color:var(--ink-primary);">Inspection completed</strong>
+                    <span class="mono">${esc(rma.warehouseInspection.conditionGrade)} → ${esc(rma.warehouseInspection.disposition)}</span>
+                  </div>
+                  <div style="margin-bottom:4px;">Inspector: ${esc(rma.warehouseInspection.inspectorName)} · Serial verified: ${rma.warehouseInspection.serialNumberVerified ? 'Yes' : 'No'}</div>
+                  <div style="margin-bottom:4px;">Notes: ${esc(rma.warehouseInspection.inspectorNotes)}</div>
+                  <div>Stock delta: <strong class="mono">${esc(rma.warehouseInspection.inventoryDelta?.label || 'Recorded')}</strong></div>
+                </div>
+              `
+                : `
+                <form id="warehouse-inspect-form" class="form-stack">
+                  <div class="field">
+                    <label for="wh-inspector-notes">Inspector notes</label>
+                    <textarea id="wh-inspector-notes" rows="3" placeholder="Document serial match, physical damage, packaging state, and included accessories...">${esc(
+                      document.getElementById('wh-inspector-notes')?.value || ''
+                    )}</textarea>
+                  </div>
+
+                  <div class="field">
+                    <label for="wh-unboxing-image">Unboxing photo <span style="font-weight:400;color:var(--ink-muted);">(optional, sent to Multimodal Co-Pilot)</span></label>
+                    <input type="file" id="wh-unboxing-image" accept="image/jpeg,image/png,image/webp" />
+                  </div>
+
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-ask-copilot">
+                      Ask Warehouse AI Co-Pilot
+                    </button>
+                    <span class="section-caption">Suggests condition grade, disposition, and vendor claim summary</span>
+                  </div>
+
+                  <div id="wh-copilot-slot">${copilotBoxHtml}</div>
+
+                  <div class="field-grid-2">
+                    <div class="field">
+                      <label for="wh-condition-grade">Condition grade</label>
+                      <select id="wh-condition-grade" name="conditionGrade">
+                        <option value="GRADE_A_NEW" ${suggestedGrade === 'GRADE_A_NEW' ? 'selected' : ''}>GRADE_A_NEW — Factory sealed / New</option>
+                        <option value="GRADE_B_OPEN_BOX" ${suggestedGrade === 'GRADE_B_OPEN_BOX' ? 'selected' : ''}>GRADE_B_OPEN_BOX — Open box / Light wear</option>
+                        <option value="GRADE_C_DEFECTIVE" ${suggestedGrade === 'GRADE_C_DEFECTIVE' ? 'selected' : ''}>GRADE_C_DEFECTIVE — Defective / Damaged</option>
+                        <option value="GRADE_F_FRAUD_WRONG_ITEM" ${suggestedGrade === 'GRADE_F_FRAUD_WRONG_ITEM' ? 'selected' : ''}>GRADE_F_FRAUD_WRONG_ITEM — Fraud / Wrong item</option>
+                      </select>
+                    </div>
+                    <div class="field" style="justify-content:flex-end;">
+                      <label class="check-row" for="wh-serial-verified">
+                        <input type="checkbox" id="wh-serial-verified" name="serialNumberVerified" checked />
+                        <span>Serial number verified</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label>Inventory disposition</label>
+                    <div class="disposition-grid">
+                      <label class="disposition-card">
+                        <span class="disposition-head">
+                          <input type="radio" name="disposition" value="RESTOCK_SELLABLE" ${suggestedDisp === 'RESTOCK_SELLABLE' ? 'checked' : ''} />
+                          <span>Restock sellable</span>
+                        </span>
+                        <span class="disposition-sub">sellable_stock +${rma.quantity}</span>
+                      </label>
+                      <label class="disposition-card">
+                        <span class="disposition-head">
+                          <input type="radio" name="disposition" value="MOVE_TO_REFURB" ${suggestedDisp === 'MOVE_TO_REFURB' ? 'checked' : ''} />
+                          <span>Move to refurb</span>
+                        </span>
+                        <span class="disposition-sub">refurb_stock +${rma.quantity}</span>
+                      </label>
+                      <label class="disposition-card">
+                        <span class="disposition-head">
+                          <input type="radio" name="disposition" value="SCRAP_WRITE_OFF" ${suggestedDisp === 'SCRAP_WRITE_OFF' ? 'checked' : ''} />
+                          <span>Scrap write-off</span>
+                        </span>
+                        <span class="disposition-sub">scrap_count +${rma.quantity}</span>
+                      </label>
+                      <label class="disposition-card">
+                        <span class="disposition-head">
+                          <input type="radio" name="disposition" value="REJECT_RETURN_TO_SENDER" ${suggestedDisp === 'REJECT_RETURN_TO_SENDER' ? 'checked' : ''} />
+                          <span>Return to sender</span>
+                        </span>
+                        <span class="disposition-sub">No stock change</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding-top:12px;border-top:1px solid var(--border-hairline);flex-wrap:wrap;">
+                    <span class="section-caption">${
+                      !canInspect ? 'Complete Step 1 dock check-in above to unlock Step 2.' : 'Transitions RMA to RESOLVED atomically.'
+                    }</span>
+                    <button type="submit" class="btn btn-primary" id="btn-complete-inspection" ${!canInspect ? 'disabled' : ''}>
+                      Complete inspection &amp; update inventory
+                    </button>
+                  </div>
+                </form>
+              `
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    const receiveBtn = document.getElementById('btn-mark-received');
+    if (receiveBtn) {
+      receiveBtn.addEventListener('click', async () => {
+        receiveBtn.disabled = true;
+        receiveBtn.textContent = 'Checking in...';
+        try {
+          const res = await Api.receiveWarehousePackage(rma.id);
+          state.warehouseScanned = res.rma;
+          state.warehouseInventory = res.inventory;
+          state.warehouseInbound = await Api.getWarehouseInboundList();
+          updateShellChrome();
+          showToast(`${res.rma.rmaCode} checked in at Dock Gate 4B`, 'success');
+          renderWarehousePortal();
+        } catch {
+          receiveBtn.disabled = false;
+          receiveBtn.textContent = 'Mark package received at dock';
+        }
+      });
+    }
+
+    const copilotBtn = document.getElementById('btn-ask-copilot');
+    if (copilotBtn) {
+      copilotBtn.addEventListener('click', async () => {
+        const notesEl = document.getElementById('wh-inspector-notes');
+        const notes = notesEl ? notesEl.value.trim() : '';
+        if (!notes) {
+          showToast('Enter inspection notes before consulting AI Co-Pilot.', 'warning');
+          if (notesEl) notesEl.focus();
+          return;
+        }
+        const orig = copilotBtn.textContent;
+        copilotBtn.disabled = true;
+        copilotBtn.textContent = 'Analyzing notes...';
+        try {
+          const unboxingInput = document.getElementById('wh-unboxing-image');
+          const unboxingFile = unboxingInput && unboxingInput.files && unboxingInput.files[0] ? unboxingInput.files[0] : null;
+          const suggestion = await Api.askWarehouseAiCopilot(rma.id, notes, unboxingFile);
+          state.warehouseAiSuggestion = suggestion;
+          state.warehouseUnboxingUrl = suggestion.unboxingImageUrl || null;
+          const gradeSelect = document.getElementById('wh-condition-grade');
+          if (gradeSelect) gradeSelect.value = suggestion.suggestedConditionGrade;
+          const dispRadio = slot.querySelector(`input[name="disposition"][value="${suggestion.suggestedDisposition}"]`);
+          if (dispRadio) dispRadio.checked = true;
+          const copilotSlot = document.getElementById('wh-copilot-slot');
+          if (copilotSlot) {
+            copilotSlot.innerHTML = `
+              <div class="copilot-box">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px;">
+                  <strong>Warehouse AI Co-Pilot</strong>
+                  <span class="mono" style="font-size:11px;color:var(--ink-muted);">${suggestion.confidence}% confidence</span>
+                </div>
+                <div style="margin-bottom:4px;">Suggested: <span class="mono">${esc(suggestion.suggestedConditionGrade)}</span> → <span class="mono">${esc(suggestion.suggestedDisposition)}</span></div>
+                <div style="margin-bottom:4px;color:var(--ink-secondary);"><strong>Vendor claim:</strong> ${esc(suggestion.vendorClaimSummary)}</div>
+                <div style="font-size:11.5px;color:var(--ink-muted);">${esc(suggestion.reasoning)}</div>
+              </div>
+            `;
+          }
+          showToast(`Suggested ${suggestion.suggestedConditionGrade} · ${suggestion.suggestedDisposition}`, 'success');
+        } catch {
+          // handled by api.js
+        } finally {
+          copilotBtn.disabled = false;
+          copilotBtn.textContent = orig;
+        }
+      });
+    }
+
+    const inspectForm = document.getElementById('warehouse-inspect-form');
+    if (inspectForm) {
+      inspectForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const inspectorNotes = document.getElementById('wh-inspector-notes').value.trim();
+        const conditionGrade = document.getElementById('wh-condition-grade').value;
+        const serialNumberVerified = document.getElementById('wh-serial-verified').checked;
+        const disposition = inspectForm.querySelector('input[name="disposition"]:checked')?.value || 'MOVE_TO_REFURB';
+        const vendorClaimSummary = state.warehouseAiSuggestion?.vendorClaimSummary || '';
+
+        const submitBtn = document.getElementById('btn-complete-inspection');
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Committing...';
+
+        try {
+          const res = await Api.completeWarehouseInspection(rma.id, {
+            inspectorNotes,
+            conditionGrade,
+            serialNumberVerified,
+            disposition,
+            vendorClaimSummary,
+            unboxingImageUrl: state.warehouseUnboxingUrl || undefined,
+          });
+          state.warehouseUnboxingUrl = null;
+          state.warehouseScanned = res.rma;
+          state.warehouseInventory = res.updatedInventory;
+          state.warehouseLastConfirm = {
+            rmaCode: res.rma.rmaCode,
+            deltaLabel: res.inventoryDelta.label,
+          };
+          state.warehouseInbound = await Api.getWarehouseInboundList();
+          updateShellChrome();
+          showToast(`Resolved ${res.rma.rmaCode} (${res.inventoryDelta.label})`, 'success');
+          renderWarehousePortal();
+        } catch {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Complete inspection & update inventory';
+        }
+      });
+    }
+  }
+
+  // ============================================================================
+  // Auth Modal Controls
+  // ============================================================================
+
+  const DEMO_PASSWORD = 'Demo@1234';
+  const FALLBACK_DEMO_ACCOUNTS = [
+    {
+      id: 'usr-rahul',
+      fullName: 'Rahul Sharma',
+      email: 'rahul.sharma@gmail.com',
+      role: 'CUSTOMER',
+      initials: 'RS',
+      roleLabel: 'Customer',
+      subtitle: 'Shop, Orders, Returns & Exchanges',
+    },
+    {
+      id: 'usr-priya',
+      fullName: 'Priya Nair',
+      email: 'priya.nair@support.intellireturn',
+      role: 'SUPPORT_AGENT',
+      initials: 'PN',
+      roleLabel: 'Support Agent',
+      subtitle: 'AI Triage Queue, Fraud Alerts & Analytics',
+    },
+    {
+      id: 'usr-vikram',
+      fullName: 'Vikram Deshmukh',
+      email: 'vikram.deshmukh@warehouse.intellireturn',
+      role: 'WAREHOUSE_OPS',
+      initials: 'VD',
+      roleLabel: 'Warehouse Ops',
+      subtitle: 'Gate 4B Dock Receiving & Atomic Inspection',
+    },
+  ];
+
+  async function ensureBootstrapLoaded() {
+    if (Array.isArray(state.workspaces) && state.workspaces.length > 0 && state.aiEngine) return;
+    try {
+      const boot = await Api.getBootstrap();
+      if (boot) {
+        if (Array.isArray(boot.workspaces)) state.workspaces = boot.workspaces;
+        state.workspaceSwitchEnabled = Boolean(boot.workspaceSwitchEnabled);
+        if (boot.aiEngine) state.aiEngine = boot.aiEngine;
+      }
+    } catch {
+      // Fallback defaults will be used if offline
+    }
+  }
+
+  function renderQuickLoginPanel() {
+    const host = document.getElementById('auth-quick-login');
+    if (!host) return;
+    const accounts =
+      Array.isArray(state.workspaces) && state.workspaces.length > 0
+        ? state.workspaces
+        : FALLBACK_DEMO_ACCOUNTS;
+
+    host.innerHTML = `
+      <div class="demo-quick-head">
+        <span class="demo-quick-title">Quick Demo Login (3 Portals)</span>
+        <span class="demo-pass-pill">Pass: <code class="mono">${esc(DEMO_PASSWORD)}</code></span>
+      </div>
+      <div class="demo-quick-list">
+        ${accounts
+          .map(
+            (acc) => `
+          <button type="button" class="demo-account-btn" data-quick-email="${esc(acc.email)}">
+            <span class="demo-account-avatar role-${esc(String(acc.role || '').toLowerCase())}">${esc(acc.initials || 'IR')}</span>
+            <span class="demo-account-meta">
+              <span class="demo-account-top">
+                <strong>${esc(acc.fullName)}</strong>
+                <span class="demo-role-tag role-${esc(String(acc.role || '').toLowerCase())}">${esc(acc.roleLabel || acc.role)}</span>
+              </span>
+              <span class="demo-account-email mono">${esc(acc.email)}</span>
+              <span class="demo-account-sub">${esc(acc.subtitle || '')}</span>
+            </span>
+            <span class="demo-account-action">Sign in &rarr;</span>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  function openAuthModal() {
+    document.getElementById('auth-modal-backdrop').hidden = false;
+    setAuthTab('login');
+    renderQuickLoginPanel();
+    ensureBootstrapLoaded().then(() => {
+      if (!document.getElementById('auth-modal-backdrop').hidden) {
+        renderQuickLoginPanel();
+      }
+    });
+    document.getElementById('login-email').focus();
+  }
+
+  function closeAuthModal() {
+    document.getElementById('auth-modal-backdrop').hidden = true;
+  }
+
+  function setAuthTab(mode) {
+    const isLogin = mode === 'login';
+    document.getElementById('auth-login-form').hidden = !isLogin;
+    document.getElementById('auth-register-form').hidden = isLogin;
+    document.getElementById('tab-auth-login').classList.toggle('active', isLogin);
+    document.getElementById('tab-auth-login').setAttribute('aria-selected', isLogin ? 'true' : 'false');
+    document.getElementById('tab-auth-register').classList.toggle('active', !isLogin);
+    document.getElementById('tab-auth-register').setAttribute('aria-selected', !isLogin ? 'true' : 'false');
+    document.getElementById('auth-modal-title').textContent = isLogin
+      ? 'Sign in to IntelliReturn'
+      : 'Create account';
+  }
+
+  // ============================================================================
+  // Event Wiring & Initialization
+  // ============================================================================
+
+  function bindStaticEvents() {
+    document.getElementById('btn-close-pdp')?.addEventListener('click', closeProductDetail);
+    document.getElementById('product-detail-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'product-detail-backdrop') closeProductDetail();
+    });
+    document.getElementById('btn-close-cart-drawer')?.addEventListener('click', closeCartDrawer);
+    document.getElementById('cart-drawer-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'cart-drawer-backdrop') closeCartDrawer();
+    });
+
+    document.getElementById('btn-open-sidebar').addEventListener('click', openMobileSidebar);
+    document.getElementById('btn-close-sidebar').addEventListener('click', closeMobileSidebar);
+    document.getElementById('sidebar-scrim').addEventListener('click', closeMobileSidebar);
+
+    document.getElementById('sidebar-nav').addEventListener('click', (e) => {
+      const custBtn = e.target.closest('[data-cust-tab]');
+      if (custBtn) {
+        state.customerTab = custBtn.dataset.custTab;
+        updateShellChrome();
+        renderCustomerPortal();
+        closeMobileSidebar();
+        return;
+      }
+      const filterBtn = e.target.closest('[data-side-filter]');
+      if (filterBtn) {
+        applyAdminFilter(filterBtn.dataset.sideFilter);
+        closeMobileSidebar();
+      }
+    });
+
+    document.getElementById('brand-home-link').addEventListener('click', (e) => {
+      e.preventDefault();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    document.getElementById('btn-open-auth').addEventListener('click', openAuthModal);
+    document.getElementById('btn-logout').addEventListener('click', () => {
+      Api.clearSession();
+      state.user = null;
+      closeInspectionDrawer();
+      closeRmaModal();
+      closeMobileSidebar();
+      showToast('Signed out.', 'info');
+      routeActivePortal();
+    });
+
+    document.getElementById('btn-close-auth-modal').addEventListener('click', closeAuthModal);
+    document.querySelectorAll('[data-close-auth]').forEach((b) => b.addEventListener('click', closeAuthModal));
+    document.getElementById('tab-auth-login').addEventListener('click', () => setAuthTab('login'));
+    document.getElementById('tab-auth-register').addEventListener('click', () => setAuthTab('register'));
+
+    const regEmailInput = document.getElementById('reg-email');
+    const regDetectedRole = document.getElementById('reg-detected-role');
+    function updateDetectedRolePreview(emailVal) {
+      if (!regDetectedRole) return;
+      const domain = String(emailVal || '').trim().toLowerCase().split('@')[1] || '';
+      if (domain.startsWith('support.intellireturn')) {
+        regDetectedRole.innerHTML = 'Support Agent Portal (<code class="mono">@support.intellireturn</code>)';
+      } else if (domain.startsWith('warehouse.intellireturn')) {
+        regDetectedRole.innerHTML = 'Warehouse Operations Portal (<code class="mono">@warehouse.intellireturn</code>)';
+      } else {
+        regDetectedRole.innerHTML = 'Customer Portal (<code class="mono">@gmail.com</code>)';
+      }
+    }
+    if (regEmailInput) {
+      regEmailInput.addEventListener('input', () => updateDetectedRolePreview(regEmailInput.value));
+    }
+
+    async function completeAuthSuccess(res, toastMsg) {
+      Api.setSession(res.token, res.user);
+      state.user = res.user;
+      closeAuthModal();
+      showToast(toastMsg, 'success');
+      if (res.user.role === 'CUSTOMER' && Array.isArray(state.pendingOrderItems) && state.pendingOrderItems.length > 0) {
+        const pending = state.pendingOrderItems;
+        state.pendingOrderItems = null;
+        await checkoutCartItems(pending);
+      } else {
+        await ensureBootstrapLoaded();
+    await routeActivePortal();
+      }
+    }
+
+    document.getElementById('auth-login-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const email = document.getElementById('login-email').value.trim();
+      const password = document.getElementById('login-password').value;
+      if (!email || !password) {
+        showToast('Enter both email and password.', 'warning');
+        return;
+      }
+      const btn = document.getElementById('btn-submit-login');
+      btn.disabled = true;
+      try {
+        const res = await Api.login(email, password);
+        await completeAuthSuccess(res, `Signed in as ${res.user.fullName} (${res.user.role})`);
+      } catch {
+        // handled by api.js
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('auth-quick-login')?.addEventListener('click', async (ev) => {
+      const card = ev.target.closest('[data-quick-email]');
+      if (!card) return;
+      const email = card.dataset.quickEmail;
+      if (!email) return;
+      const emailInput = document.getElementById('login-email');
+      const passInput = document.getElementById('login-password');
+      if (emailInput) emailInput.value = email;
+      if (passInput) passInput.value = DEMO_PASSWORD;
+
+      const allCards = document.querySelectorAll('#auth-quick-login .demo-account-btn');
+      allCards.forEach((b) => { b.disabled = true; });
+      card.classList.add('is-loading');
+      try {
+        const res = await Api.login(email, DEMO_PASSWORD);
+        await completeAuthSuccess(res, `Signed in as ${res.user.fullName} (${res.user.role})`);
+      } catch {
+        // handled by api.js
+      } finally {
+        allCards.forEach((b) => { b.disabled = false; });
+        card.classList.remove('is-loading');
+      }
+    });
+
+    document.getElementById('auth-register-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const fullName = document.getElementById('reg-name').value.trim();
+      const email = document.getElementById('reg-email').value.trim();
+      const password = document.getElementById('reg-password').value;
+      if (!fullName || !email || password.length < 6) {
+        showToast('Provide full name, valid email, and password (min 6 characters).', 'warning');
+        return;
+      }
+      const btn = document.getElementById('btn-submit-register');
+      btn.disabled = true;
+      try {
+        const res = await Api.register(fullName, email, password);
+        await completeAuthSuccess(res, `Account created for ${res.user.fullName} (${res.user.role})`);
+      } catch {
+        // handled by api.js
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-close-rma-modal').addEventListener('click', closeRmaModal);
+    document.getElementById('btn-cancel-rma').addEventListener('click', closeRmaModal);
+    document.getElementById('rma-request-form').addEventListener('submit', submitReturnRequest);
+
+    const dropzone = document.getElementById('rma-dropzone');
+    const photoInput = document.getElementById('rma-photo-input');
+    dropzone.addEventListener('click', (e) => {
+      if (e.target.closest('#btn-remove-photo')) return;
+      photoInput.click();
+    });
+    dropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        photoInput.click();
+      }
+    });
+    photoInput.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files[0]) handleSelectedPhoto(e.target.files[0]);
+    });
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('drag-over');
+    });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('drag-over');
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+        handleSelectedPhoto(e.dataTransfer.files[0]);
+      }
+    });
+    document.getElementById('btn-remove-photo').addEventListener('click', (e) => {
+      e.stopPropagation();
+      resetPhotoDropzone();
+    });
+
+    document.getElementById('btn-close-drawer').addEventListener('click', closeInspectionDrawer);
+    document.getElementById('inspection-drawer-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'inspection-drawer-backdrop') closeInspectionDrawer();
+    });
+
+    // Global click-to-copy & evidence lightbox triggers
+    document.addEventListener('click', async (e) => {
+      const copyBtn = e.target.closest('[data-copy]');
+      if (copyBtn) {
+        e.stopPropagation();
+        const text = copyBtn.dataset.copy;
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          // fallback copy
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        const origHtml = copyBtn.innerHTML;
+        copyBtn.classList.add('copied');
+        copyBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+        showToast(`Copied ${text}`, 'info');
+        window.setTimeout(() => {
+          copyBtn.classList.remove('copied');
+          copyBtn.innerHTML = origHtml;
+        }, 1500);
+        return;
+      }
+
+      const zoomTarget = e.target.closest('[data-lightbox-src]');
+      if (zoomTarget) {
+        openLightbox(
+          zoomTarget.dataset.lightboxSrc,
+          zoomTarget.dataset.lightboxTitle,
+          zoomTarget.dataset.lightboxSub
+        );
+      }
+    });
+
+    // Lightbox wiring
+    document.getElementById('btn-close-lightbox').addEventListener('click', closeLightbox);
+    document.getElementById('lightbox-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'lightbox-backdrop') closeLightbox();
+    });
+    document.getElementById('btn-lightbox-zoom').addEventListener('click', toggleLightboxZoom);
+    document.getElementById('lightbox-img').addEventListener('click', toggleLightboxZoom);
+
+    // Command Palette wiring
+    document.getElementById('cmdk-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'cmdk-backdrop') closeCmdk();
+    });
+    document.getElementById('cmdk-input').addEventListener('input', (e) => {
+      renderCmdkResults(e.target.value);
+    });
+    document.getElementById('cmdk-input').addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (state.cmdkItems.length > 0) {
+          state.cmdkActiveIndex = (state.cmdkActiveIndex + 1) % state.cmdkItems.length;
+          updateCmdkSelection();
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (state.cmdkItems.length > 0) {
+          state.cmdkActiveIndex = (state.cmdkActiveIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
+          updateCmdkSelection();
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const chosen = state.cmdkItems[state.cmdkActiveIndex];
+        if (chosen && typeof chosen.action === 'function') {
+          closeCmdk();
+          chosen.action();
+        }
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      const isModK = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k';
+      const activeTag = document.activeElement?.tagName;
+      const typingInField = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+
+      const zoomTarget = document.activeElement?.closest?.('[data-lightbox-src]');
+      if (zoomTarget && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        openLightbox(
+          zoomTarget.dataset.lightboxSrc,
+          zoomTarget.dataset.lightboxTitle,
+          zoomTarget.dataset.lightboxSub
+        );
+        return;
+      }
+
+      if (isModK || (e.key === '/' && !typingInField)) {
+        e.preventDefault();
+        if (document.getElementById('cmdk-backdrop').hidden) openCmdk();
+        else closeCmdk();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (!document.getElementById('lightbox-backdrop').hidden) {
+          closeLightbox();
+          return;
+        }
+        if (!document.getElementById('cmdk-backdrop').hidden) {
+          closeCmdk();
+          return;
+        }
+        closeInspectionDrawer();
+        closeRmaModal();
+        closeAuthModal();
+        closeMobileSidebar();
+        return;
+      }
+
+      // Keyboard row triage inside Support Agent queue
+      const anyOverlayOpen =
+        !document.getElementById('lightbox-backdrop').hidden ||
+        !document.getElementById('cmdk-backdrop').hidden ||
+        !document.getElementById('inspection-drawer-backdrop').hidden ||
+        !document.getElementById('rma-modal-backdrop').hidden ||
+        !document.getElementById('auth-modal-backdrop').hidden;
+
+      if (
+        !anyOverlayOpen &&
+        !typingInField &&
+        state.user &&
+        (state.user.role === 'SUPPORT_AGENT' || state.user.role === 'ADMIN')
+      ) {
+        const rows = getFilteredSortedAdminRows();
+        if (rows.length === 0) return;
+
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.adminSelectedIndex =
+            state.adminSelectedIndex < rows.length - 1 ? state.adminSelectedIndex + 1 : 0;
+          renderAdminQueueTable();
+          document.querySelector('#admin-queue-table-wrap tr.kb-selected')?.scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.adminSelectedIndex =
+            state.adminSelectedIndex > 0 ? state.adminSelectedIndex - 1 : rows.length - 1;
+          renderAdminQueueTable();
+          document.querySelector('#admin-queue-table-wrap tr.kb-selected')?.scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'Enter' && state.adminSelectedIndex >= 0 && rows[state.adminSelectedIndex]) {
+          e.preventDefault();
+          openInspectionDrawer(rows[state.adminSelectedIndex].id);
+        }
+      }
+    });
+  }
+
+  // ============================================================================
+  // Evidence Photo Lightbox & Command Palette
+  // ============================================================================
+
+  function openLightbox(src, title, sub) {
+    const validSrc = safeImageUrl(src);
+    if (!validSrc) return;
+    state.lightboxZoomed = false;
+    document.getElementById('lightbox-img').src = validSrc;
+    document.getElementById('lightbox-title').textContent = title || 'Evidence Inspection';
+    document.getElementById('lightbox-sub').textContent = sub || '';
+    document.getElementById('lightbox-stage').classList.remove('is-zoomed');
+    document.getElementById('btn-lightbox-zoom').textContent = 'Zoom 2×';
+    document.getElementById('lightbox-backdrop').hidden = false;
+  }
+
+  function toggleLightboxZoom() {
+    state.lightboxZoomed = !state.lightboxZoomed;
+    document.getElementById('lightbox-stage').classList.toggle('is-zoomed', state.lightboxZoomed);
+    document.getElementById('btn-lightbox-zoom').textContent = state.lightboxZoomed ? 'Fit to screen' : 'Zoom 2×';
+  }
+
+  function closeLightbox() {
+    document.getElementById('lightbox-backdrop').hidden = true;
+    state.lightboxZoomed = false;
+  }
+
+  function buildCmdkCatalog() {
+    const items = [];
+    if (state.user) {
+      if (state.user.role === 'SUPPORT_AGENT' || state.user.role === 'ADMIN') {
+        state.adminQueue.forEach((r) => {
+          items.push({
+            group: 'RMAs in Queue',
+            title: `${r.rmaCode} · ${r.customerName}`,
+            sub: `${r.productName} · ${r.sku} · ${formatMoney(r.refundAmount)}`,
+            meta: humanStatus(r.status),
+            action: () => openInspectionDrawer(r.id),
+          });
+        });
+        [
+          { key: 'ALL', label: 'Filter: All RMAs' },
+          { key: 'PENDING_REVIEW', label: 'Filter: Pending Review' },
+          { key: 'AI_AUTO_APPROVED', label: 'Filter: AI Auto-Approved' },
+          { key: 'HIGH_RISK', label: 'Filter: High-Risk Fraud' },
+        ].forEach((f) => {
+          items.push({
+            group: 'Queue Views',
+            title: f.label,
+            sub: 'Update active Support Operations filter',
+            meta: 'View',
+            action: () => applyAdminFilter(f.key),
+          });
+        });
+      } else if (state.user.role === 'CUSTOMER') {
+        state.customerRmas.forEach((r) => {
+          items.push({
+            group: 'My Return Requests',
+            title: `${r.rmaCode} · ${r.productName}`,
+            sub: `${r.sku} · ${formatMoney(r.refundAmount)}`,
+            meta: humanStatus(r.status),
+            action: () => {
+              state.customerTab = 'returns';
+              updateShellChrome();
+              renderCustomerPortal();
+              const el = document.getElementById(`cust-rma-${r.rmaCode}`);
+              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            },
+          });
+        });
+        [
+          { tab: 'all', label: 'View: Orders & Returns Overview' },
+          { tab: 'orders', label: 'View: Delivered Orders' },
+          { tab: 'returns', label: 'View: Returns Tracker' },
+        ].forEach((v) => {
+          items.push({
+            group: 'Customer Views',
+            title: v.label,
+            sub: 'Switch customer portal view',
+            meta: 'View',
+            action: () => {
+              state.customerTab = v.tab;
+              updateShellChrome();
+              renderCustomerPortal();
+            },
+          });
+        });
+      } else if (state.user.role === 'WAREHOUSE_OPS') {
+        state.warehouseInbound.forEach((r) => {
+          items.push({
+            group: 'Inbound Dock Packages',
+            title: `${r.rmaCode} · ${r.sku}`,
+            sub: `${r.productName} · ${humanStatus(r.status)}`,
+            meta: 'Scan',
+            action: () => {
+              const inp = document.getElementById('warehouse-scan-input');
+              if (inp) inp.value = r.rmaCode;
+              lookupWarehouseCode(r.rmaCode);
+            },
+          });
+        });
+      }
+    }
+
+    return items;
+  }
+
+  function openCmdk() {
+    const backdrop = document.getElementById('cmdk-backdrop');
+    const input = document.getElementById('cmdk-input');
+    backdrop.hidden = false;
+    input.value = '';
+    renderCmdkResults('');
+    input.focus();
+  }
+
+  function closeCmdk() {
+    document.getElementById('cmdk-backdrop').hidden = true;
+  }
+
+  function updateCmdkSelection() {
+    const container = document.getElementById('cmdk-results');
+    container.querySelectorAll('.cmdk-item').forEach((el, idx) => {
+      const active = idx === state.cmdkActiveIndex;
+      el.classList.toggle('active', active);
+      if (active) el.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function renderCmdkResults(queryStr) {
+    const q = queryStr.trim().toLowerCase();
+    const catalog = buildCmdkCatalog();
+    const matched = catalog.filter(
+      (item) =>
+        !q ||
+        item.title.toLowerCase().includes(q) ||
+        item.sub.toLowerCase().includes(q) ||
+        item.group.toLowerCase().includes(q)
+    );
+    state.cmdkItems = matched.slice(0, 14);
+    state.cmdkActiveIndex = 0;
+
+    const container = document.getElementById('cmdk-results');
+    if (state.cmdkItems.length === 0) {
+      container.innerHTML = `<div class="cmdk-empty">No matching RMAs, views, or workspaces.</div>`;
+      return;
+    }
+
+    let html = '';
+    let lastGroup = '';
+    state.cmdkItems.forEach((item, idx) => {
+      if (item.group !== lastGroup) {
+        html += `<div class="cmdk-group-label">${esc(item.group)}</div>`;
+        lastGroup = item.group;
+      }
+      html += `
+        <button type="button" class="cmdk-item ${idx === 0 ? 'active' : ''}" data-cmdk-idx="${idx}" role="option">
+          <div>
+            <div class="cmdk-item-title">${esc(item.title)}</div>
+            <div class="cmdk-item-sub">${esc(item.sub)}</div>
+          </div>
+          <span class="kbd-hint">${esc(item.meta)}</span>
+        </button>
+      `;
+    });
+    container.innerHTML = html;
+
+    container.querySelectorAll('[data-cmdk-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const chosen = state.cmdkItems[Number(btn.dataset.cmdkIdx)];
+        if (chosen && typeof chosen.action === 'function') {
+          closeCmdk();
+          chosen.action();
+        }
+      });
+    });
+  }
+
+  async function init() {
+    Api.configureHandlers({
+      onToast: showToast,
+      onAuthError: () => {
+        state.user = null;
+        routeActivePortal();
+      },
+    });
+
+    bindStaticEvents();
+
+    const storedUser = Api.getStoredUser();
+    const token = Api.getToken();
+
+    if (storedUser && token) {
+      state.user = storedUser;
+    } else {
+      state.user = null;
+    }
+
+    await ensureBootstrapLoaded();
+    await routeActivePortal();
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})(window, document);
