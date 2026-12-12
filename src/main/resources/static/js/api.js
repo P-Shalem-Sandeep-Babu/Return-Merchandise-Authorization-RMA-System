@@ -185,8 +185,17 @@
 
     // Storefront & Portal A: Customer
     getShopProducts: () => request('/api/shop/products', { skipAuth: true }),
-    placeCustomerOrder: (items, applyStoreCredit = false) =>
-      request('/api/customer/orders', { method: 'POST', body: { items, applyStoreCredit } }),
+    placeCustomerOrder: (items, checkoutOpts = {}) =>
+      request('/api/customer/orders', {
+        method: 'POST',
+        body: {
+          items,
+          applyStoreCredit: Boolean(checkoutOpts.applyStoreCredit),
+          paymentMethod: checkoutOpts.paymentMethod || 'UPI / Instant Pay',
+          emiPlan: checkoutOpts.emiPlan || null,
+          deliveryAddress: checkoutOpts.deliveryAddress || null,
+        },
+      }),
     getCustomerWallet: () => request('/api/customer/wallet'),
     getCustomerOrders: () => request('/api/customer/orders'),
     getCustomerRmas: () => request('/api/customer/rma'),
@@ -203,6 +212,7 @@
 
     // Portal B: Support Agent / Admin
     getAdminAnalytics: () => request('/api/admin/analytics'),
+    getAdminWallets: () => request('/api/admin/wallets'),
     getAdminQueue: (filter) =>
       request(`/api/admin/rma/queue${filter && filter !== 'ALL' ? `?filter=${encodeURIComponent(filter)}` : ''}`),
     getAdminRmaDetail: (rmaId) => request(`/api/admin/rma/${encodeURIComponent(rmaId)}`),

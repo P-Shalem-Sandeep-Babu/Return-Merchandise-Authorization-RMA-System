@@ -57,7 +57,159 @@ public class MySqlRmaRepository {
         "ALTER TABLE `rma_requests` ADD COLUMN `fraud_signals` JSON NULL AFTER `fraud_risk_score`");
     ensureColumn("rma_requests", "store_credit_credited",
         "ALTER TABLE `rma_requests` ADD COLUMN `store_credit_credited` TINYINT(1) NOT NULL DEFAULT 0 AFTER `fraud_signals`");
+    ensureColumn("orders", "payment_method",
+        "ALTER TABLE `orders` ADD COLUMN `payment_method` VARCHAR(60) NULL AFTER `status`");
+    ensureColumn("orders", "emi_plan",
+        "ALTER TABLE `orders` ADD COLUMN `emi_plan` VARCHAR(160) NULL AFTER `payment_method`");
+    ensureColumn("orders", "delivery_address",
+        "ALTER TABLE `orders` ADD COLUMN `delivery_address` VARCHAR(350) NULL AFTER `emi_plan`");
+    ensureColumn("orders", "store_credit_applied",
+        "ALTER TABLE `orders` ADD COLUMN `store_credit_applied` DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER `delivery_address`");
+    ensureColumn("orders", "net_payable",
+        "ALTER TABLE `orders` ADD COLUMN `net_payable` DECIMAL(12, 2) NULL AFTER `store_credit_applied`");
     seedDefaultPersonasIfEmpty();
+    syncExpandedLifestyleCatalog();
+  }
+
+  private void syncExpandedLifestyleCatalog() {
+    try {
+      List<ShopProduct> extras = List.of(
+          buildCatalogProduct(
+              "prod-lg-wm9", "SKU-LG-WM9", "LG 9kg AI Direct Drive Front Load Washing Machine", "LG", "Appliances",
+              38990, 49990, 14, 30, true, "/images/prod_washing_machine.jpg",
+              "AI Direct Drive front-load washer with Steam+ allergen removal, 1400 RPM spin, and smart ThinQ diagnostics.",
+              List.of(spec("Capacity", "9 kg"), spec("Motor", "AI Direct Drive 1400 RPM"), spec("Hygiene", "Steam+ 99.9% Allergen Removal"), spec("Energy", "5-Star BEE Inverter")),
+              List.of(
+                  variant("var-lg-wm9-blk", "Middle Black", "9 kg", "#1E293B", 38990, 49990, 8, "/images/prod_washing_machine.jpg"),
+                  variant("var-lg-wm9-slv", "Platinum Silver", "8 kg", "#94A3B8", 34990, 44990, 6, "/images/prod_washing_machine.jpg")
+              )
+          ),
+          buildCatalogProduct(
+              "prod-ffx-mtb29", "SKU-FFX-MTB29", "Firefox Tremor 29\" MTB Mountain Cycle (21-Speed)", "Firefox", "Sports & Cycles",
+              22499, 28990, 16, 15, true, "/images/prod_mountain_cycle.jpg",
+              "Lightweight 6061 alloy hardtail mountain cycle with Shimano Tourney 21-speed drivetrain and dual disc brakes.",
+              List.of(spec("Frame", "6061 Alloy Hardtail"), spec("Gears", "Shimano 21-Speed"), spec("Brakes", "Dual Mechanical Disc"), spec("Suspension", "100mm Lockout Fork")),
+              List.of(
+                  variant("var-ffx-blk", "Matte Cyan Black", "29\" Wheel", "#0F172A", 22499, 28990, 9, "/images/prod_mountain_cycle.jpg"),
+                  variant("var-ffx-red", "Crimson Red", "27.5\" Wheel", "#DC2626", 20999, 26990, 7, "/images/prod_mountain_cycle.jpg")
+              )
+          ),
+          buildCatalogProduct(
+              "prod-zra-drs01", "SKU-ZRA-DRS01", "Zara Emerald Floral Silk Midi Dress", "Zara", "Fashion & Dresses",
+              4490, 5990, 36, 15, true, "/images/prod_floral_dress.jpg",
+              "Breathable mulberry silk-blend floral midi dress with V-neckline, flutter sleeves, and instant size-swap support.",
+              List.of(spec("Fabric", "100% Mulberry Silk Blend"), spec("Silhouette", "A-Line Midi · Flutter Sleeve"), spec("Care", "Gentle Cold Wash"), spec("Exchange", "1-Click Size Swap")),
+              List.of(
+                  variant("var-zra-m", "Emerald Teal", "Size M", "#0D9488", 4490, 5990, 14, "/images/prod_floral_dress.jpg"),
+                  variant("var-zra-s", "Emerald Teal", "Size S", "#14B8A6", 4490, 5990, 10, "/images/prod_floral_dress.jpg"),
+                  variant("var-zra-l", "Emerald Teal", "Size L", "#115E59", 4490, 5990, 12, "/images/prod_floral_dress.jpg")
+              )
+          ),
+          buildCatalogProduct(
+              "prod-nke-peg41", "SKU-NKE-PEG41", "Nike Air Zoom Pegasus 41 Running Shoes", "Nike", "Fashion & Dresses",
+              11495, 13995, 28, 15, true, "/images/prod_running_shoes.jpg",
+              "Dual Air Zoom units with ReactX foam midsole for responsive daily road running and effortless UK size exchanges.",
+              List.of(spec("Cushioning", "Dual Air Zoom + ReactX"), spec("Upper", "Engineered Breathable Mesh"), spec("Weight", "297g (UK 9)"), spec("Exchange", "Free Size Exchange")),
+              List.of(
+                  variant("var-nke-uk9", "Volt Black", "UK 9", "#111827", 11495, 13995, 11, "/images/prod_running_shoes.jpg"),
+                  variant("var-nke-uk10", "Volt Black", "UK 10", "#374151", 11495, 13995, 9, "/images/prod_running_shoes.jpg"),
+                  variant("var-nke-uk8", "Volt Black", "UK 8", "#4B5563", 11495, 13995, 8, "/images/prod_running_shoes.jpg")
+              )
+          ),
+          buildCatalogProduct(
+              "prod-dys-tp07", "SKU-DYS-TP07", "Dyson Purifier Cool TP07 HEPA Air Purifier", "Dyson", "Appliances",
+              44900, 52900, 11, 30, true, "/images/prod_air_purifier.jpg",
+              "Fully sealed HEPA H13 + activated carbon filtration capturing 99.95% of ultrafine allergens across 600 sq ft.",
+              List.of(spec("Filtration", "HEPA H13 + Carbon"), spec("Coverage", "600 sq ft"), spec("Airflow", "290 L/sec Air Multiplier"), spec("Control", "MyDyson App + Voice")),
+              List.of(
+                  variant("var-dys-wht", "White / Silver", "Tower", "#E2E8F0", 44900, 52900, 6, "/images/prod_air_purifier.jpg"),
+                  variant("var-dys-nkl", "Nickel / Blue", "Tower", "#475569", 46900, 54900, 5, "/images/prod_air_purifier.jpg")
+              )
+          ),
+          buildCatalogProduct(
+              "prod-apl-aw10", "SKU-APL-AW10", "Apple Watch Series 10 GPS + Cellular (46mm)", "Apple", "Wearables",
+              54900, 59900, 16, 15, true, "/images/prod_smartwatch.jpg",
+              "Wide-angle LTPO3 Always-On Retina OLED display, S10 SiP chip, 50m swimproof, ECG, and sleep apnea alerts.",
+              List.of(spec("Display", "46mm Wide-Angle LTPO3 OLED"), spec("Chip", "S10 SiP Dual-Core"), spec("Waterproof", "50m Swimproof"), spec("Sensors", "ECG, Blood Oxygen, Temp")),
+              List.of(
+                  variant("var-aw10-blk", "Jet Black", "46mm GPS+Cell", "#0F172A", 54900, 59900, 10, "/images/prod_smartwatch.jpg"),
+                  variant("var-aw10-ti", "Natural Titanium", "46mm GPS+Cell", "#94A3B8", 64900, 69900, 6, "/images/prod_smartwatch.jpg")
+              )
+          )
+      );
+
+      for (ShopProduct p : extras) {
+        jdbc.update(
+            """
+            INSERT INTO products (
+              id, sku, name, brand, category, price, mrp, sellable_stock, refurb_stock, scrap_count,
+              return_window_days, is_returnable, reference_image_url, description, specs, variants, version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, 1)
+            ON DUPLICATE KEY UPDATE
+              name = VALUES(name),
+              brand = VALUES(brand),
+              category = VALUES(category),
+              price = VALUES(price),
+              mrp = VALUES(mrp),
+              reference_image_url = VALUES(reference_image_url),
+              description = VALUES(description),
+              specs = VALUES(specs),
+              variants = COALESCE(variants, VALUES(variants))
+            """,
+            p.id, p.sku, p.name, p.brand, p.category, p.price, p.mrp, p.sellableStock,
+            p.returnWindowDays, p.isReturnable ? 1 : 0, p.referenceImageUrl, p.description,
+            writeJson(p.specs), writeJson(p.variants)
+        );
+      }
+    } catch (Exception ignored) {
+      // Ignore in test contexts where products table is absent
+    }
+  }
+
+  private static ShopProduct buildCatalogProduct(
+      String id, String sku, String name, String brand, String category,
+      double price, double mrp, int stock, int windowDays, boolean returnable,
+      String imageUrl, String description, List<ProductSpec> specs, List<ProductVariant> variants
+  ) {
+    ShopProduct p = new ShopProduct();
+    p.id = id;
+    p.sku = sku;
+    p.name = name;
+    p.brand = brand;
+    p.category = category;
+    p.price = price;
+    p.mrp = mrp;
+    p.sellableStock = stock;
+    p.returnWindowDays = windowDays;
+    p.isReturnable = returnable;
+    p.referenceImageUrl = imageUrl;
+    p.description = description;
+    p.specs = specs;
+    p.variants = variants;
+    return p;
+  }
+
+  private static ProductSpec spec(String label, String value) {
+    ProductSpec s = new ProductSpec();
+    s.label = label;
+    s.value = value;
+    return s;
+  }
+
+  private static ProductVariant variant(
+      String id, String name, String storage, String colorHex,
+      double price, double mrp, int stock, String image
+  ) {
+    ProductVariant v = new ProductVariant();
+    v.id = id;
+    v.name = name;
+    v.storage = storage;
+    v.colorHex = colorHex;
+    v.price = price;
+    v.mrp = mrp;
+    v.stock = stock;
+    v.images = List.of(image);
+    return v;
   }
 
   private void ensureColumn(String table, String column, String ddl) {
@@ -366,6 +518,11 @@ public class MySqlRmaRepository {
       rec.customerId = String.valueOf(o.get("customer_id"));
       rec.deliveredDate = String.valueOf(o.get("delivered_date")).substring(0, 10);
       rec.totalAmount = toDouble(o.get("total_amount"));
+      rec.paymentMethod = o.get("payment_method") != null ? String.valueOf(o.get("payment_method")) : null;
+      rec.emiPlan = o.get("emi_plan") != null ? String.valueOf(o.get("emi_plan")) : null;
+      rec.deliveryAddress = o.get("delivery_address") != null ? String.valueOf(o.get("delivery_address")) : null;
+      rec.storeCreditApplied = o.get("store_credit_applied") != null ? toDouble(o.get("store_credit_applied")) : 0.0;
+      rec.netPayable = o.get("net_payable") != null ? toDouble(o.get("net_payable")) : rec.totalAmount;
       rec.orderItems = byOrder.getOrDefault(rec.id, List.of());
       result.add(rec);
     }
@@ -418,6 +575,46 @@ public class MySqlRmaRepository {
   public void updateUserFraudRiskScore(String customerId, int newScore) {
     int clamped = Math.max(0, Math.min(100, newScore));
     jdbc.update("UPDATE users SET fraud_risk_score = ? WHERE id = ?", clamped, customerId);
+  }
+
+  public void updateOrderCheckoutMeta(
+      String orderId,
+      String paymentMethod,
+      String emiPlan,
+      String deliveryAddress,
+      double storeCreditApplied,
+      double netPayable
+  ) {
+    jdbc.update(
+        "UPDATE orders SET payment_method = ?, emi_plan = ?, delivery_address = ?, store_credit_applied = ?, net_payable = ? WHERE id = ?",
+        paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable, orderId
+    );
+  }
+
+  public List<CustomerWalletSummary> getAllCustomerWallets() {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        """
+        SELECT u.id, u.full_name, u.email, u.store_credit_balance, u.fraud_risk_score,
+               (SELECT COUNT(*) FROM orders o WHERE o.customer_id = u.id) AS order_count,
+               (SELECT COUNT(*) FROM rma_requests r WHERE r.customer_id = u.id) AS rma_count
+        FROM users u
+        WHERE u.role = 'CUSTOMER'
+        ORDER BY u.store_credit_balance DESC, u.full_name ASC
+        """
+    );
+    List<CustomerWalletSummary> out = new ArrayList<>();
+    for (Map<String, Object> r : rows) {
+      out.add(new CustomerWalletSummary(
+          String.valueOf(r.get("id")),
+          String.valueOf(r.get("full_name")),
+          String.valueOf(r.get("email")),
+          toDouble(r.get("store_credit_balance")),
+          toInt(r.get("fraud_risk_score")),
+          toInt(r.get("order_count")),
+          toInt(r.get("rma_count"))
+      ));
+    }
+    return out;
   }
 
   public double getUserStoreCreditBalance(String userId) {

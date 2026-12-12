@@ -38,6 +38,19 @@ public class AdminAndWarehouseController {
     return engine.computeAdminAnalytics(repo.getAllRmas());
   }
 
+  @GetMapping("/api/admin/wallets")
+  public Map<String, Object> getCustomerWallets() {
+    List<CustomerWalletSummary> wallets = repo.getAllCustomerWallets();
+    double totalBalance = RmaEngineService.round2(
+        wallets.stream().mapToDouble(CustomerWalletSummary::storeCreditBalance).sum()
+    );
+    return Map.of(
+        "totalBalance", totalBalance,
+        "customerCount", wallets.size(),
+        "wallets", wallets
+    );
+  }
+
   @GetMapping("/api/admin/rma/queue")
   public List<RmaRecord> getAdminQueue(@RequestParam(value = "filter", defaultValue = "ALL") String rawFilter) {
     String filter = rawFilter.trim().toUpperCase(Locale.ROOT);

@@ -45,7 +45,37 @@ public class ShopAndCustomerController {
   @GetMapping("/api/customer/wallet")
   public Map<String, Object> getWallet(Authentication auth) {
     JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
-    return Map.of("storeCreditBalance", repo.getUserStoreCreditBalance(customer.sub()));
+    double balance = repo.getUserStoreCreditBalance(customer.sub());
+
+    List<Map<String, Object>> ledger = new ArrayList<>();
+    for (RmaRecord r : repo.getRmasByCustomerId(customer.sub())) {
+      if (r.resolutionType == ResolutionType.STORE_CREDIT && r.storeCreditCredited && r.refundAmount > 0) {
+        ledger.add(Map.of(
+            "type", "CREDIT",
+            "title", "Store Credit +10% Bonus · " + r.rmaCode,
+            "subtitle", r.productName,
+            "amount", r.refundAmount,
+            "date", r.updatedAt
+        ));
+      }
+    }
+    for (OrderRecord o : repo.getOrdersByCustomerId(customer.sub())) {
+      if (o.storeCreditApplied != null && o.storeCreditApplied > 0) {
+        ledger.add(Map.of(
+            "type", "DEBIT",
+            "title", "Redeemed on Order · " + o.orderNumber,
+            "subtitle", o.paymentMethod != null ? o.paymentMethod : "Storefront Checkout",
+            "amount", o.storeCreditApplied,
+            "date", o.deliveredDate
+        ));
+      }
+    }
+    ledger.sort((a, b) -> String.valueOf(b.get("date")).compareTo(String.valueOf(a.get("date"))));
+
+    return Map.of(
+        "storeCreditBalance", balance,
+        "transactions", ledger
+    );
   }
 
   @SuppressWarnings("unchecked")
@@ -79,6 +109,16 @@ public class ShopAndCustomerController {
     }
 
     boolean applyStoreCredit = Boolean.TRUE.equals(body.get("applyStoreCredit"));
+    String paymentMethod = body.get("paymentMethod") != null && !String.valueOf(body.get("paymentMethod")).isBlank()
+        ? String.valueOf(body.get("paymentMethod")).trim()
+        : "UPI / Instant Pay";
+    String emiPlan = body.get("emiPlan") != null && !String.valueOf(body.get("emiPlan")).isBlank()
+        ? String.valueOf(body.get("emiPlan")).trim()
+        : null;
+    String deliveryAddress = body.get("deliveryAddress") != null && !String.valueOf(body.get("deliveryAddress")).isBlank()
+        ? String.valueOf(body.get("deliveryAddress")).trim()
+        : "Flat 208, Whitefield Main Rd, Bengaluru 560066";
+
     OrderRecord created = repo.createCustomerOrder(customer.sub(), items);
     double walletBalance = repo.getUserStoreCreditBalance(customer.sub());
     double storeCreditApplied = 0.0;
@@ -88,8 +128,18 @@ public class ShopAndCustomerController {
       remainingStoreCredit = repo.adjustUserStoreCreditBalance(customer.sub(), -storeCreditApplied);
     }
 
+    double netPayable = RmaEngineService.round2(Math.max(0.0, created.totalAmount - storeCreditApplied));
+    if (netPayable == 0.0 && storeCreditApplied > 0) {
+      paymentMethod = "IntelliReturn Wallet";
+      emiPlan = null;
+    }
+    repo.updateOrderCheckoutMeta(created.id, paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable);
+
+    created.paymentMethod = paymentMethod;
+    created.emiPlan = emiPlan;
+    created.deliveryAddress = deliveryAddress;
     created.storeCreditApplied = storeCreditApplied;
-    created.netPayable = RmaEngineService.round2(Math.max(0.0, created.totalAmount - storeCreditApplied));
+    created.netPayable = netPayable;
     created.remainingStoreCredit = remainingStoreCredit;
     enrichOrderEligibility(created);
     return ResponseEntity.status(HttpStatus.CREATED).body(created);

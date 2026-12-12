@@ -39,6 +39,7 @@ public final class RmaModels {
     public String id;
     public String name;
     public String storage;
+    public String colorHex;
     public double price;
     public Double mrp;
     public int stock;
@@ -93,11 +94,24 @@ public final class RmaModels {
     public double totalAmount;
     public List<OrderItemRecord> orderItems = new ArrayList<>();
 
-    // Enriched wallet checkout fields
+    // Enriched wallet & Amazon/Flipkart checkout fields
+    public String paymentMethod;
+    public String emiPlan;
+    public String deliveryAddress;
     public Double storeCreditApplied;
     public Double netPayable;
     public Double remainingStoreCredit;
   }
+
+  public record CustomerWalletSummary(
+      String id,
+      String fullName,
+      String email,
+      double storeCreditBalance,
+      int fraudRiskScore,
+      int orderCount,
+      int rmaCount
+  ) {}
 
   public static class AuditLogEntry {
     public String id;

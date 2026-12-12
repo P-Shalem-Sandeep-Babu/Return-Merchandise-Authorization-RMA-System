@@ -334,6 +334,22 @@
     </aside>
   </div>
 
+  <!-- Amazon / Flipkart Style Checkout & EMI Modal -->
+  <div class="modal-backdrop" id="checkout-modal-backdrop" hidden>
+    <div class="modal-dialog modal-xl checkout-modal" role="dialog" aria-modal="true" aria-labelledby="checkout-modal-title">
+      <div class="modal-header checkout-modal-head">
+        <div>
+          <span class="shop-sku mono">INTELLIRETURN SECURE CHECKOUT</span>
+          <h2 class="modal-title" id="checkout-modal-title">Review Order, EMI &amp; Payment</h2>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-checkout" aria-label="Close checkout">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="checkout-modal-body"></div>
+    </div>
+  </div>
+
   <!-- Toast Notification Stack -->
   <div class="toast-stack" id="toast-stack" role="status" aria-live="polite"></div>
 </body>

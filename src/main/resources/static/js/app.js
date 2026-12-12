@@ -22,15 +22,19 @@
     heroSlide: 0,
     selectedVariants: {},
     cart: {},
+    wishlist: (() => { try { return JSON.parse(localStorage.getItem('ir_wishlist') || '[]'); } catch { return []; } })(),
+    recentlyViewed: (() => { try { return JSON.parse(localStorage.getItem('ir_recent') || '[]'); } catch { return []; } })(),
     walletBalance: 0,
+    walletTransactions: [],
     applyStoreCredit: true,
     pendingOrderItems: null,
     customerOrders: [],
     customerRmas: [],
-    customerTab: 'shop', // 'shop' | 'all' | 'orders' | 'returns'
+    customerTab: 'shop', // 'shop' | 'all' | 'orders' | 'returns' | 'wallet'
     selectedPhotoFile: null,
     // Admin
     adminAnalytics: null,
+    adminWallets: null,
     adminQueue: [],
     adminFilter: 'ALL',
     adminSearch: '',
@@ -455,7 +459,7 @@
 
     const products = state.shopProducts || [];
     const rawCats = Array.from(new Set(products.map((p) => p.category)));
-    const categoryOrder = ['Smartphones', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
+    const categoryOrder = ['Smartphones', 'Appliances', 'Sports & Cycles', 'Fashion & Dresses', 'Wearables', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
     rawCats.sort((a, b) => {
       const ia = categoryOrder.indexOf(a);
       const ib = categoryOrder.indexOf(b);
@@ -525,7 +529,7 @@
                 <span class="store-nav-kicker">AI Tracker</span>
                 <strong class="store-nav-strong">Returns (${state.customerRmas.length})</strong>
               </button>
-              <span class="wallet-pill mono" title="Available Store Credit Wallet Balance">Wallet ${formatWholeMoney(state.walletBalance || 0)}</span>
+              <button type="button" class="wallet-pill mono ${state.customerTab === 'wallet' ? 'is-active' : ''}" id="store-btn-wallet" title="View Store Credit Wallet & History">Wallet ${formatWholeMoney(state.walletBalance || 0)}</button>
             `
                 : `
               <button type="button" class="store-nav-link" id="store-btn-signin">
@@ -563,6 +567,7 @@
             <button type="button" class="store-sub-item ${state.customerTab === 'all' ? 'active' : ''}" data-nav-tab="all">My Overview</button>
             <button type="button" class="store-sub-item ${state.customerTab === 'orders' ? 'active' : ''}" data-nav-tab="orders">Delivered Orders</button>
             <button type="button" class="store-sub-item ${state.customerTab === 'returns' ? 'active' : ''}" data-nav-tab="returns">Returns &amp; Exchanges</button>
+            <button type="button" class="store-sub-item ${state.customerTab === 'wallet' ? 'active' : ''}" data-nav-tab="wallet">Wallet (${formatWholeMoney(state.walletBalance || 0)})</button>
           `
               : ''
           }
@@ -625,6 +630,11 @@
     });
     document.getElementById('store-btn-returns')?.addEventListener('click', () => {
       state.customerTab = 'returns';
+      updateShellChrome();
+      renderCustomerPortal();
+    });
+    document.getElementById('store-btn-wallet')?.addEventListener('click', () => {
+      state.customerTab = 'wallet';
       updateShellChrome();
       renderCustomerPortal();
     });
@@ -761,6 +771,14 @@
           </span>
           <span class="nav-count">${highRisk}</span>
         </button>
+        <div class="nav-group-label" style="margin-top:10px;">Retention &amp; Credits</div>
+        <button type="button" class="nav-item ${state.adminFilter === 'WALLETS' ? 'active' : ''}" data-side-filter="WALLETS">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M16 12h4"/></svg>
+            <span>Customer Wallets</span>
+          </span>
+          <span class="nav-count">${state.adminWallets ? state.adminWallets.customerCount : ''}</span>
+        </button>
       `;
       topRightEl.innerHTML = `
         <button type="button" class="topbar-cmdk-btn" id="btn-open-cmdk" aria-label="Open quick search">
@@ -858,6 +876,7 @@
       state.customerOrders = Array.isArray(orders) ? orders : [];
       state.customerRmas = Array.isArray(rmas) ? rmas : [];
       state.walletBalance = Number(walletRes?.storeCreditBalance ?? 0);
+      state.walletTransactions = Array.isArray(walletRes?.transactions) ? walletRes.transactions : [];
       if (state.user) state.user.storeCreditBalance = state.walletBalance;
       updateShellChrome();
       renderCustomerPortal();
@@ -910,7 +929,353 @@
     `;
   }
 
-  async function checkoutCartItems(items, applyStoreCredit = state.applyStoreCredit) {
+  function closeCheckoutModal() {
+    const backdrop = document.getElementById('checkout-modal-backdrop');
+    if (backdrop) backdrop.hidden = true;
+  }
+
+  function openCheckoutModal(items) {
+    const backdrop = document.getElementById('checkout-modal-backdrop');
+    const body = document.getElementById('checkout-modal-body');
+    if (!backdrop || !body) return;
+
+    const products = state.shopProducts || [];
+    const resolvedItems = items.map((reqItem) => {
+      const prod = products.find((p) => p.id === reqItem.productId);
+      const variants = prod && Array.isArray(prod.variants) ? prod.variants : [];
+      const variant = (reqItem.variantId && variants.find((v) => v.id === reqItem.variantId)) || variants[0] || null;
+      const unitPrice = variant ? Number(variant.price) : Number(prod?.price || 0);
+      const mrp = variant?.mrp || prod?.mrp || unitPrice;
+      const imageUrl = (variant && variant.images && variant.images[0]) || prod?.referenceImageUrl || null;
+      return {
+        ...reqItem,
+        prod,
+        variant,
+        unitPrice,
+        mrp: Number(mrp),
+        imageUrl,
+        qty: Math.max(1, Number(reqItem.quantity || 1)),
+      };
+    }).filter((x) => Boolean(x.prod));
+
+    if (resolvedItems.length === 0) return;
+
+    const savedAddresses = [
+      { id: 'home', label: 'Home', text: `${state.user?.fullName || 'Customer'}, Flat 208, Whitefield Main Rd, Bengaluru 560066 · +91 98450 11223` },
+      { id: 'office', label: 'Office', text: `${state.user?.fullName || 'Customer'}, Prestige Tech Park, Tower B, Outer Ring Rd, Bengaluru 560103` },
+    ];
+    let selectedAddrId = 'home';
+    let customAddress = '';
+    let paymentMethod = 'EMI';
+    let selectedBank = 'HDFC Bank';
+    let selectedTenure = 6;
+    let upiId = 'rahul.sharma@okhdfcbank';
+    let applyWallet = Boolean(state.applyStoreCredit && Number(state.walletBalance || 0) > 0);
+
+    const emiPlans = [
+      { months: 3, apr: 0, tag: 'No-Cost EMI' },
+      { months: 6, apr: 0, tag: 'No-Cost EMI' },
+      { months: 9, apr: 13, tag: '13% p.a.' },
+      { months: 12, apr: 14, tag: '14% p.a.' },
+    ];
+
+    function calcEmiMonthly(principal, months, apr) {
+      if (principal <= 0) return { monthly: 0, interest: 0, total: 0 };
+      if (apr === 0) {
+        const m = Math.round(principal / months);
+        return { monthly: m, interest: 0, total: principal };
+      }
+      const r = apr / 12 / 100;
+      const factor = Math.pow(1 + r, months);
+      const emi = (principal * r * factor) / (factor - 1);
+      const total = Math.round(emi * months);
+      return { monthly: Math.round(emi), interest: Math.max(0, total - Math.round(principal)), total };
+    }
+
+    function renderCheckout() {
+      const totalQty = resolvedItems.reduce((s, i) => s + i.qty, 0);
+      const subtotal = resolvedItems.reduce((s, i) => s + i.unitPrice * i.qty, 0);
+      const mrpTotal = resolvedItems.reduce((s, i) => s + Math.max(i.mrp, i.unitPrice) * i.qty, 0);
+      const savings = Math.max(0, mrpTotal - subtotal);
+      const walletAvail = Number(state.walletBalance || 0);
+      const walletUsed = applyWallet && walletAvail > 0 ? Math.min(walletAvail, subtotal) : 0;
+      const netPayable = Math.max(0, subtotal - walletUsed);
+      const chosenPlan = emiPlans.find((p) => p.months === selectedTenure) || emiPlans[1];
+      const emiCalc = calcEmiMonthly(netPayable, chosenPlan.months, chosenPlan.apr);
+
+      body.innerHTML = `
+        <div class="checkout-grid">
+          <div class="checkout-left">
+            <!-- 1. Delivery Address -->
+            <section class="checkout-step-card">
+              <div class="checkout-step-head">
+                <span class="checkout-step-num">1</span>
+                <strong>Delivery Address</strong>
+              </div>
+              <div class="checkout-addr-list">
+                ${savedAddresses
+                  .map(
+                    (a) => `
+                  <label class="checkout-radio-card ${selectedAddrId === a.id ? 'active' : ''}">
+                    <input type="radio" name="ck-addr" value="${a.id}" ${selectedAddrId === a.id ? 'checked' : ''} />
+                    <div>
+                      <span class="badge badge-muted">${esc(a.label)}</span>
+                      <div class="checkout-radio-sub">${esc(a.text)}</div>
+                    </div>
+                  </label>
+                `
+                  )
+                  .join('')}
+                <label class="checkout-radio-card ${selectedAddrId === 'custom' ? 'active' : ''}">
+                  <input type="radio" name="ck-addr" value="custom" ${selectedAddrId === 'custom' ? 'checked' : ''} />
+                  <div style="flex:1;">
+                    <strong>Use another delivery address</strong>
+                    ${
+                      selectedAddrId === 'custom'
+                        ? `<input type="text" id="ck-custom-addr" class="checkout-input" placeholder="House no, Street, City, Pincode..." value="${esc(customAddress)}" style="margin-top:6px;" />`
+                        : ''
+                    }
+                  </div>
+                </label>
+              </div>
+            </section>
+
+            <!-- 2. Payment Method & EMI -->
+            <section class="checkout-step-card">
+              <div class="checkout-step-head">
+                <span class="checkout-step-num">2</span>
+                <strong>Payment Method &amp; EMI Options</strong>
+              </div>
+
+              ${
+                walletAvail > 0
+                  ? `
+                <label class="cart-wallet-box" style="margin-top:0;margin-bottom:10px;">
+                  <input type="checkbox" id="ck-use-wallet" ${applyWallet ? 'checked' : ''} />
+                  <div>
+                    <strong>Pay with IntelliReturn Wallet (${formatMoney(walletAvail)} available)</strong>
+                    <div class="section-caption">Instantly deducts ${formatMoney(walletUsed)} from your total</div>
+                  </div>
+                </label>
+              `
+                  : ''
+              }
+
+              <div class="checkout-pay-list">
+                <label class="checkout-radio-card ${paymentMethod === 'EMI' ? 'active' : ''}">
+                  <input type="radio" name="ck-pay" value="EMI" ${paymentMethod === 'EMI' ? 'checked' : ''} />
+                  <div style="flex:1;">
+                    <div class="checkout-pay-title">
+                      <strong>EMI (Easy Installments)</strong>
+                      <span class="badge badge-success">No-Cost EMI Available</span>
+                    </div>
+                    <div class="checkout-radio-sub">From ${formatWholeMoney(calcEmiMonthly(netPayable, 12, 14).monthly)}/mo · Instant approval on major cards</div>
+                    ${
+                      paymentMethod === 'EMI'
+                        ? `
+                      <div class="checkout-emi-box">
+                        <div class="checkout-emi-bank-row">
+                          <label for="ck-emi-bank" class="section-caption">Select Bank:</label>
+                          <select id="ck-emi-bank" class="ecom-sort-select">
+                            ${['HDFC Bank', 'ICICI Bank', 'SBI Card', 'Axis Bank', 'Kotak Mahindra'].map((b) => `<option value="${b}" ${selectedBank === b ? 'selected' : ''}>${b}</option>`).join('')}
+                          </select>
+                        </div>
+                        <div class="checkout-emi-plans">
+                          ${emiPlans
+                            .map((pl) => {
+                              const calc = calcEmiMonthly(netPayable, pl.months, pl.apr);
+                              return `
+                                <button type="button" class="emi-plan-btn ${selectedTenure === pl.months ? 'active' : ''}" data-emi-months="${pl.months}">
+                                  <div class="emi-plan-top">
+                                    <strong>${pl.months} Months</strong>
+                                    <span class="emi-tag ${pl.apr === 0 ? 'is-nocost' : ''}">${pl.tag}</span>
+                                  </div>
+                                  <div class="emi-plan-amt mono">${formatWholeMoney(calc.monthly)}/mo</div>
+                                  <div class="emi-plan-int">${calc.interest === 0 ? '₹0 interest' : `+${formatWholeMoney(calc.interest)} interest`}</div>
+                                </button>
+                              `;
+                            })
+                            .join('')}
+                        </div>
+                      </div>
+                    `
+                        : ''
+                    }
+                  </div>
+                </label>
+
+                <label class="checkout-radio-card ${paymentMethod === 'UPI' ? 'active' : ''}">
+                  <input type="radio" name="ck-pay" value="UPI" ${paymentMethod === 'UPI' ? 'checked' : ''} />
+                  <div style="flex:1;">
+                    <div class="checkout-pay-title">
+                      <strong>UPI (Google Pay · PhonePe · Paytm)</strong>
+                      <span class="badge badge-muted">Instant</span>
+                    </div>
+                    ${
+                      paymentMethod === 'UPI'
+                        ? `<input type="text" id="ck-upi-id" class="checkout-input" placeholder="yourname@okaxis" value="${esc(upiId)}" style="margin-top:6px;" />`
+                        : `<div class="checkout-radio-sub">Pay directly from your bank app</div>`
+                    }
+                  </div>
+                </label>
+
+                <label class="checkout-radio-card ${paymentMethod === 'CARD' ? 'active' : ''}">
+                  <input type="radio" name="ck-pay" value="CARD" ${paymentMethod === 'CARD' ? 'checked' : ''} />
+                  <div>
+                    <strong>Credit / Debit / ATM Card</strong>
+                    <div class="checkout-radio-sub">Visa · Mastercard · RuPay (256-bit secured)</div>
+                  </div>
+                </label>
+
+                <label class="checkout-radio-card ${paymentMethod === 'COD' ? 'active' : ''}">
+                  <input type="radio" name="ck-pay" value="COD" ${paymentMethod === 'COD' ? 'checked' : ''} />
+                  <div>
+                    <strong>Cash on Delivery / Pay at Doorstep</strong>
+                    <div class="checkout-radio-sub">Pay via cash or UPI QR when courier arrives</div>
+                  </div>
+                </label>
+              </div>
+            </section>
+
+            <!-- 3. Items Review -->
+            <section class="checkout-step-card">
+              <div class="checkout-step-head">
+                <span class="checkout-step-num">3</span>
+                <strong>Review Items &amp; Delivery (${totalQty} item${totalQty > 1 ? 's' : ''})</strong>
+                <span class="badge badge-success" style="margin-left:auto;">FREE Delivery Tomorrow</span>
+              </div>
+              <div class="checkout-items-mini">
+                ${resolvedItems
+                  .map(
+                    (it) => `
+                  <div class="checkout-mini-row">
+                    <div class="cart-item-thumb">${renderResilientImg(it.imageUrl, it.prod.name, it.prod.sku)}</div>
+                    <div style="flex:1;min-width:0;">
+                      <div class="cart-item-title">${esc(it.prod.name)}</div>
+                      ${it.variant ? `<div class="cart-item-var">${esc(it.variant.name)} · ${esc(it.variant.storage)}</div>` : ''}
+                      <div class="cart-item-price mono">Qty ${it.qty} × ${formatWholeMoney(it.unitPrice)} = <strong>${formatWholeMoney(it.unitPrice * it.qty)}</strong></div>
+                    </div>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>
+            </section>
+          </div>
+
+          <!-- Right Summary Card -->
+          <aside class="checkout-right">
+            <div class="checkout-summary-card">
+              <h3 class="checkout-summary-title">Order Price Details</h3>
+              <div class="cart-sum-row"><span>Price (${totalQty} item${totalQty > 1 ? 's' : ''})</span><span class="mono">${formatWholeMoney(mrpTotal)}</span></div>
+              ${savings > 0 ? `<div class="cart-sum-row is-credit"><span>Store Discount</span><span class="mono">−${formatWholeMoney(savings)}</span></div>` : ''}
+              <div class="cart-sum-row"><span>Delivery Charges</span><span class="is-credit">FREE</span></div>
+              ${walletUsed > 0 ? `<div class="cart-sum-row is-credit"><span>IntelliReturn Wallet</span><span class="mono">−${formatMoney(walletUsed)}</span></div>` : ''}
+              <div class="cart-sum-row is-total"><span>Total Payable</span><span class="mono">${formatMoney(netPayable)}</span></div>
+              ${
+                paymentMethod === 'EMI' && netPayable > 0
+                  ? `<div class="checkout-emi-note">Paying via <strong>${chosenPlan.months}M ${chosenPlan.tag}</strong> (${esc(selectedBank)}): <strong class="mono">${formatWholeMoney(emiCalc.monthly)}/mo</strong></div>`
+                  : ''
+              }
+              <button type="button" class="btn-ecom-buy" id="ck-confirm-pay" style="width:100%;margin-top:12px;padding:12px 16px;font-size:14px;">
+                ${netPayable === 0 ? 'Place Order (Paid via Wallet)' : paymentMethod === 'EMI' ? `Pay ${formatWholeMoney(emiCalc.monthly)}/mo & Place Order` : `Place Your Order (${formatMoney(netPayable)})`}
+              </button>
+              <div class="checkout-safe-note">100% Safe &amp; Protected · 15–30 Day AI Return &amp; Variant Exchange</div>
+            </div>
+          </aside>
+        </div>
+      `;
+
+      body.querySelectorAll('input[name="ck-addr"]').forEach((r) => {
+        r.addEventListener('change', () => {
+          selectedAddrId = r.value;
+          renderCheckout();
+        });
+      });
+      document.getElementById('ck-custom-addr')?.addEventListener('input', (e) => {
+        customAddress = e.target.value;
+      });
+      document.getElementById('ck-use-wallet')?.addEventListener('change', (e) => {
+        applyWallet = Boolean(e.target.checked);
+        renderCheckout();
+      });
+      body.querySelectorAll('input[name="ck-pay"]').forEach((r) => {
+        r.addEventListener('change', () => {
+          paymentMethod = r.value;
+          renderCheckout();
+        });
+      });
+      document.getElementById('ck-emi-bank')?.addEventListener('change', (e) => {
+        selectedBank = e.target.value;
+      });
+      body.querySelectorAll('[data-emi-months]').forEach((b) => {
+        b.addEventListener('click', () => {
+          selectedTenure = Number(b.dataset.emiMonths || 6);
+          renderCheckout();
+        });
+      });
+      document.getElementById('ck-upi-id')?.addEventListener('input', (e) => {
+        upiId = e.target.value;
+      });
+
+      document.getElementById('ck-confirm-pay')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        btn.textContent = 'Processing Payment...';
+
+        const chosenAddr =
+          selectedAddrId === 'custom'
+            ? (customAddress.trim() || savedAddresses[0].text)
+            : (savedAddresses.find((a) => a.id === selectedAddrId)?.text || savedAddresses[0].text);
+
+        const payLabel =
+          netPayable === 0
+            ? 'IntelliReturn Wallet'
+            : paymentMethod === 'EMI'
+              ? `${selectedBank} EMI (${chosenPlan.months}M ${chosenPlan.tag})`
+              : paymentMethod === 'UPI'
+                ? `UPI (${upiId.trim() || 'Instant Pay'})`
+                : paymentMethod === 'CARD'
+                  ? 'Credit / Debit Card'
+                  : 'Cash on Delivery (COD)';
+
+        const emiStr =
+          netPayable > 0 && paymentMethod === 'EMI'
+            ? `${chosenPlan.months}M ${chosenPlan.tag} · ${formatWholeMoney(emiCalc.monthly)}/mo · ${selectedBank}`
+            : null;
+
+        try {
+          const order = await Api.placeCustomerOrder(
+            resolvedItems.map((i) => ({ productId: i.productId, variantId: i.variantId, quantity: i.qty })),
+            {
+              applyStoreCredit: applyWallet,
+              paymentMethod: payLabel,
+              emiPlan: emiStr,
+              deliveryAddress: chosenAddr,
+            }
+          );
+          state.cart = {};
+          state.pendingOrderItems = null;
+          if (typeof order.remainingStoreCredit === 'number') {
+            state.walletBalance = Number(order.remainingStoreCredit);
+            state.user.storeCreditBalance = state.walletBalance;
+          }
+          closeCheckoutModal();
+          showToast(`Order ${order.orderNumber} confirmed via ${payLabel}!`, 'success');
+          state.customerTab = 'orders';
+          await loadCustomerPortal();
+        } catch {
+          btn.disabled = false;
+          renderCheckout();
+        }
+      });
+    }
+
+    renderCheckout();
+    backdrop.hidden = false;
+  }
+
+  async function checkoutCartItems(items) {
     if (!state.user) {
       state.pendingOrderItems = items;
       showToast('Sign in with your @gmail.com account to complete your purchase.', 'info');
@@ -922,24 +1287,7 @@
       showToast('Switch to a @gmail.com Customer account to place orders.', 'warning');
       return;
     }
-    try {
-      const order = await Api.placeCustomerOrder(items, Boolean(applyStoreCredit));
-      state.cart = {};
-      state.pendingOrderItems = null;
-      if (typeof order.remainingStoreCredit === 'number') {
-        state.walletBalance = Number(order.remainingStoreCredit);
-        state.user.storeCreditBalance = state.walletBalance;
-      }
-      const creditMsg =
-        order.storeCreditApplied > 0
-          ? ` (Applied ${formatMoney(order.storeCreditApplied)} Store Credit)`
-          : '';
-      showToast(`Order ${order.orderNumber} placed & delivered!${creditMsg}`, 'success');
-      state.customerTab = 'orders';
-      await loadCustomerPortal();
-    } catch {
-      renderShopHome(document.getElementById('portal-root'));
-    }
+    openCheckoutModal(items);
   }
 
   function getActiveVariant(product) {
@@ -953,6 +1301,9 @@
     const products = state.shopProducts || [];
     const prod = products.find((p) => p.id === productId);
     if (!prod) return;
+
+    state.recentlyViewed = [productId, ...(state.recentlyViewed || []).filter((id) => id !== productId)].slice(0, 4);
+    try { localStorage.setItem('ir_recent', JSON.stringify(state.recentlyViewed)); } catch {}
 
     const backdrop = document.getElementById('product-detail-backdrop');
     const titleEl = document.getElementById('pdp-title');
@@ -1134,6 +1485,12 @@
       'prod-anc-900': { stars: '4.8', reviews: '1,920' },
       'prod-kb-075': { stars: '4.6', reviews: '730' },
       'prod-dck-210': { stars: '4.5', reviews: '410' },
+      'prod-lg-wm9': { stars: '4.8', reviews: '1,290' },
+      'prod-ffx-mtb29': { stars: '4.7', reviews: '540' },
+      'prod-zra-drs01': { stars: '4.8', reviews: '1,680' },
+      'prod-nke-peg41': { stars: '4.7', reviews: '2,150' },
+      'prod-dys-tp07': { stars: '4.9', reviews: '780' },
+      'prod-apl-aw10': { stars: '4.9', reviews: '3,410' },
     };
     return map[product.id] || { stars: '4.4', reviews: '290' };
   }
@@ -1151,6 +1508,8 @@
     const savings = mrp ? mrp - unitPrice : 0;
     const rating = getProductRating(p);
     const variants = Array.isArray(p.variants) ? p.variants : [];
+    const isWished = (state.wishlist || []).includes(p.id);
+    const monthlyEmi = unitPrice >= 3000 ? Math.round(unitPrice / 6) : 0;
 
     const swatchHtml =
       variants.length > 1
@@ -1181,6 +1540,7 @@
       <article class="ecom-card">
         <div class="ecom-img-stage" data-open-pdp="${esc(p.id)}" role="button" tabindex="0" aria-label="Inspect ${esc(p.name)}">
           ${discountPct > 0 ? `<span class="ecom-deal-badge">${discountPct}% OFF</span>` : ''}
+          <button type="button" class="ecom-wish-btn ${isWished ? 'active' : ''}" data-toggle-wish="${esc(p.id)}" aria-label="Save ${esc(p.name)} to wishlist" title="${isWished ? 'Saved in Wishlist' : 'Save to Wishlist'}">${isWished ? '♥' : '♡'}</button>
           ${
             p.isReturnable
               ? `<span class="ecom-assured-pill">AI Return Protected</span>`
@@ -1204,6 +1564,7 @@
               ${mrp ? `<span class="ecom-mrp">${formatWholeMoney(mrp)}</span>` : ''}
               ${savings > 0 ? `<span class="ecom-save">Save ${formatWholeMoney(savings)}</span>` : ''}
             </div>
+            ${monthlyEmi > 0 ? `<div class="ecom-emi-line">No-Cost EMI from <strong class="mono">${formatWholeMoney(monthlyEmi)}/mo</strong></div>` : ''}
             <div class="ecom-delivery-line">
               ${
                 outOfStock
@@ -1239,7 +1600,7 @@
   function renderShopHome(root) {
     const products = state.shopProducts || [];
     const rawCats = Array.from(new Set(products.map((p) => p.category)));
-    const categoryOrder = ['Smartphones', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
+    const categoryOrder = ['Smartphones', 'Appliances', 'Sports & Cycles', 'Fashion & Dresses', 'Wearables', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
     rawCats.sort((a, b) => {
       const ia = categoryOrder.indexOf(a);
       const ib = categoryOrder.indexOf(b);
@@ -1346,7 +1707,14 @@
       catalogSectionsHtml = `<div class="empty-state"><h3>No matching products</h3><p>Try clearing your search or selecting another category.</p></div>`;
     } else if (showShowcaseSections) {
       const phones = filtered.filter((p) => p.category === 'Smartphones');
-      const laptopsAndGear = filtered.filter((p) => p.category !== 'Smartphones');
+      const lifestyleAndAppliances = filtered.filter((p) =>
+        ['Appliances', 'Sports & Cycles', 'Fashion & Dresses', 'Wearables'].includes(p.category)
+      );
+      const laptopsAndGear = filtered.filter(
+        (p) =>
+          p.category !== 'Smartphones' &&
+          !['Appliances', 'Sports & Cycles', 'Fashion & Dresses', 'Wearables'].includes(p.category)
+      );
       catalogSectionsHtml = `
         ${
           phones.length > 0
@@ -1360,6 +1728,22 @@
               <button type="button" class="link-btn" data-shop-cat="Smartphones">View all Smartphones →</button>
             </div>
             <div class="ecom-grid">${phones.map(renderShopProductCard).join('')}</div>
+          </section>
+        `
+            : ''
+        }
+        ${
+          lifestyleAndAppliances.length > 0
+            ? `
+          <section class="ecom-shelf is-flipkart-shelf">
+            <div class="ecom-shelf-head">
+              <div>
+                <h2 class="ecom-shelf-title">Home Appliances, Cycles, Fashion &amp; Wearables</h2>
+                <p class="ecom-shelf-sub">Washing machines, MTB cycles, dresses, running shoes &amp; smartwatches with 1-click size/variant exchange</p>
+              </div>
+              <button type="button" class="link-btn" data-shop-cat="Fashion & Dresses">Explore Fashion →</button>
+            </div>
+            <div class="ecom-grid">${lifestyleAndAppliances.map(renderShopProductCard).join('')}</div>
           </section>
         `
             : ''
@@ -1395,7 +1779,67 @@
       `;
     }
 
+    const catThumbMap = {};
+    for (const p of products) {
+      if (!catThumbMap[p.category] && p.referenceImageUrl) catThumbMap[p.category] = p.referenceImageUrl;
+    }
+    const catStripHtml = categories
+      .map((c) => {
+        const thumb = c === 'ALL'
+          ? (products.find((p) => p.id === 'prod-zfold8-ultra')?.referenceImageUrl || products[0]?.referenceImageUrl)
+          : catThumbMap[c];
+        return `
+          <button type="button" class="ecom-cat-pill ${state.shopCategory === c ? 'active' : ''}" data-shop-cat="${esc(c)}">
+            <span class="ecom-cat-thumb">${thumb ? renderResilientImg(thumb, c, c) : ''}</span>
+            <span class="ecom-cat-label">${esc(c === 'ALL' ? 'Top Deals' : c)}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    const heroSlides = [
+      {
+        productId: 'prod-zfold8-ultra',
+        kicker: 'GALAXY UNPACKED · FLAGSHIP LAUNCH',
+        title: 'Samsung Galaxy Z Fold8 Ultra 5G',
+        sub: '7.8" Dynamic AMOLED 2X · 200MP ProVisual Camera · Instant 15-Day Variant Exchange',
+        price: '₹1,54,999',
+        emi: 'No-Cost EMI from ₹25,833/mo',
+        tone: 'hero-violet',
+      },
+      {
+        productId: 'prod-mbp-2026',
+        kicker: 'PRO CREATOR WORKSTATION',
+        title: 'Apple 2026 MacBook Pro 14" (M5 Pro)',
+        sub: '24GB Unified Memory · 1TB SSD · Liquid Retina XDR · Verified AI Return Protection',
+        price: '₹1,89,900',
+        emi: 'No-Cost EMI from ₹31,650/mo',
+        tone: 'hero-slate',
+      },
+      {
+        productId: 'prod-oneplus-15r',
+        kicker: 'LIGHTNING DEAL · 18% OFF',
+        title: 'OnePlus 15R 5G · Electric Violet',
+        sub: '120W SUPERVOOC · Snapdragon Flagship · Earn +10% Store Credit Bonus on Returns',
+        price: '₹42,999',
+        emi: 'No-Cost EMI from ₹7,167/mo',
+        tone: 'hero-crimson',
+      },
+    ];
+    const activeSlideIdx = ((state.heroSlide || 0) % heroSlides.length + heroSlides.length) % heroSlides.length;
+    const activeSlide = heroSlides[activeSlideIdx];
+    const heroProd = products.find((p) => p.id === activeSlide.productId) || products[0];
+
+    const recentProds = (state.recentlyViewed || [])
+      .map((id) => products.find((p) => p.id === id))
+      .filter(Boolean);
+
     root.innerHTML = `
+      <!-- Flipkart-Style Visual Category Strip -->
+      <section class="ecom-cat-strip" aria-label="Shop by Category">
+        ${catStripHtml}
+      </section>
+
       ${
         cartCount > 0
           ? `
@@ -1405,7 +1849,7 @@
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-clear-bag">Clear Cart</button>
-          <button type="button" class="btn-ecom-buy" id="btn-checkout-bag">Place Order (${formatWholeMoney(cartTotal)})</button>
+          <button type="button" class="btn-ecom-buy" id="btn-checkout-bag">Proceed to Checkout (${formatWholeMoney(cartTotal)})</button>
         </div>
       </div>
       `
@@ -1415,6 +1859,45 @@
       ${
         showShowcaseSections
           ? `
+      <!-- Interactive Amazon / Flipkart Hero Carousel -->
+      ${
+        heroProd
+          ? `
+      <section class="ecom-hero-banner ${activeSlide.tone}" aria-label="Featured Launch Carousel">
+        <button type="button" class="hero-arrow hero-prev" id="hero-prev" aria-label="Previous slide">‹</button>
+        <div class="ecom-hero-content">
+          <span class="ecom-hero-kicker">${esc(activeSlide.kicker)}</span>
+          <h1 class="ecom-hero-title">${esc(activeSlide.title)}</h1>
+          <p class="ecom-hero-sub">${esc(activeSlide.sub)}</p>
+          <div class="ecom-hero-price-row">
+            <strong class="mono ecom-hero-price">${esc(activeSlide.price)}</strong>
+            <span class="ecom-hero-emi">${esc(activeSlide.emi)}</span>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button type="button" class="btn-hero-cta" data-open-pdp="${esc(heroProd.id)}">Shop Now →</button>
+            <button type="button" class="btn-hero-ghost" data-buy-now="${esc(heroProd.id)}">Buy with EMI</button>
+          </div>
+        </div>
+        <div class="ecom-hero-stage" data-open-pdp="${esc(heroProd.id)}" role="button" tabindex="0">
+          ${renderResilientImg(heroProd.referenceImageUrl, heroProd.name, heroProd.sku)}
+        </div>
+        <button type="button" class="hero-arrow hero-next" id="hero-next" aria-label="Next slide">›</button>
+        <div class="hero-dots">
+          ${heroSlides.map((_, idx) => `<button type="button" class="hero-dot ${idx === activeSlideIdx ? 'active' : ''}" data-hero-dot="${idx}" aria-label="Slide ${idx + 1}"></button>`).join('')}
+        </div>
+      </section>
+      `
+          : ''
+      }
+
+      <!-- Trust & Service Strip -->
+      <section class="ecom-trust-strip" aria-label="Store Guarantees">
+        <div class="trust-pill"><strong>Free Next-Day Delivery</strong><span>On all orders across India</span></div>
+        <div class="trust-pill"><strong>No-Cost EMI Available</strong><span>3 &amp; 6 Months · HDFC, ICICI, SBI</span></div>
+        <div class="trust-pill"><strong>15–30 Day AI Returns</strong><span>Instant photo triage &amp; QR slip</span></div>
+        <div class="trust-pill"><strong>+10% Store Credit Bonus</strong><span>Zero fee on wallet returns</span></div>
+      </section>
+
       <!-- Flipkart / Amazon Multi-Card Promo Mosaic -->
       <section class="ecom-promo-mosaic" aria-label="Featured Promotions">
         ${promoMosaicHtml}
@@ -1437,7 +1920,95 @@
       }
 
       ${catalogSectionsHtml}
+
+      ${
+        showShowcaseSections && recentProds.length > 0
+          ? `
+        <section class="ecom-shelf">
+          <div class="ecom-shelf-head">
+            <div>
+              <h2 class="ecom-shelf-title">Recently Viewed by You</h2>
+              <p class="ecom-shelf-sub">Pick up right where you left off</p>
+            </div>
+          </div>
+          <div class="ecom-grid">${recentProds.map(renderShopProductCard).join('')}</div>
+        </section>
+      `
+          : ''
+      }
+
+      <!-- 1st-Class E-Commerce Footer -->
+      <footer class="ecom-footer">
+        <button type="button" class="ecom-back-top" id="btn-back-to-top">Back to top ↑</button>
+        <div class="ecom-footer-grid">
+          <div>
+            <h4>IntelliReturn.in</h4>
+            <p>Enterprise e-commerce &amp; AI-powered reverse logistics platform built on Java Spring Boot, MySQL 8.0, and Gemini 2.5 Flash.</p>
+          </div>
+          <div>
+            <h4>Shop Categories</h4>
+            <button type="button" class="footer-link" data-shop-cat="Smartphones">Smartphones &amp; Foldables</button>
+            <button type="button" class="footer-link" data-shop-cat="Laptops">MacBook &amp; Pro Laptops</button>
+            <button type="button" class="footer-link" data-shop-cat="Displays">Ultrawide Monitors</button>
+            <button type="button" class="footer-link" data-shop-cat="Audio Hardware">Studio Audio</button>
+          </div>
+          <div>
+            <h4>Customer &amp; Returns</h4>
+            <span>15–30 Day AI Return Protection</span>
+            <span>1-Click Variant Exchange</span>
+            <span>+10% Store Credit Wallet Bonus</span>
+            <span>No-Cost EMI (3 &amp; 6 Months)</span>
+          </div>
+          <div>
+            <h4>Enterprise Operations</h4>
+            <span>Java 21 · Spring Boot 3.4</span>
+            <span>9-State Strict FSM + Optimistic Locking</span>
+            <a href="/api/docs" target="_blank" rel="noopener" class="footer-link">OpenAPI / Swagger Docs →</a>
+          </div>
+        </div>
+        <div class="ecom-footer-bottom">
+          <span>© 2026 IntelliReturn Enterprise RMA Platform</span>
+          <span class="mono">Port 3000 · MySQL + Gemini 2.5 Flash</span>
+        </div>
+      </footer>
     `;
+
+    document.getElementById('hero-prev')?.addEventListener('click', () => {
+      state.heroSlide = (activeSlideIdx - 1 + heroSlides.length) % heroSlides.length;
+      renderShopHome(root);
+    });
+    document.getElementById('hero-next')?.addEventListener('click', () => {
+      state.heroSlide = (activeSlideIdx + 1) % heroSlides.length;
+      renderShopHome(root);
+    });
+    root.querySelectorAll('[data-hero-dot]').forEach((dot) => {
+      dot.addEventListener('click', () => {
+        state.heroSlide = Number(dot.dataset.heroDot || 0);
+        renderShopHome(root);
+      });
+    });
+    document.getElementById('btn-back-to-top')?.addEventListener('click', () => {
+      document.getElementById('main-workspace')?.scrollTo({ top: 0, behavior: 'smooth' });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    root.querySelectorAll('[data-toggle-wish]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pid = btn.dataset.toggleWish;
+        const cur = new Set(state.wishlist || []);
+        if (cur.has(pid)) {
+          cur.delete(pid);
+          showToast('Removed from Wishlist.', 'info');
+        } else {
+          cur.add(pid);
+          showToast('Saved to Wishlist!', 'success');
+        }
+        state.wishlist = Array.from(cur);
+        try { localStorage.setItem('ir_wishlist', JSON.stringify(state.wishlist)); } catch {}
+        renderShopHome(root);
+      });
+    });
 
     document.getElementById('shop-sort-select')?.addEventListener('change', (e) => {
       state.shopSort = e.target.value;
@@ -1477,8 +2048,6 @@
     root.querySelectorAll('[data-buy-now]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const [productId, variantId] = btn.dataset.buyNow.split('::');
-        btn.disabled = true;
-        btn.textContent = 'Placing...';
         await checkoutCartItems([{ productId, variantId: variantId || undefined, quantity: 1 }]);
       });
     });
@@ -1502,10 +2071,81 @@
     });
   }
 
+  function renderCustomerWalletView(root) {
+    const ledger = Array.isArray(state.walletTransactions) ? state.walletTransactions : [];
+    const totalCredited = ledger.filter((t) => t.type === 'CREDIT').reduce((s, t) => s + Number(t.amount || 0), 0);
+    const totalSpent = ledger.filter((t) => t.type === 'DEBIT').reduce((s, t) => s + Number(t.amount || 0), 0);
+
+    root.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">IntelliReturn Store Credit Wallet</h1>
+        </div>
+        <button type="button" class="btn-ecom-buy" id="wallet-shop-now">Shop &amp; Redeem Wallet →</button>
+      </div>
+
+      <section class="wallet-hero-card">
+        <div>
+          <div class="wallet-hero-kicker">AVAILABLE STORE CREDIT BALANCE</div>
+          <div class="wallet-hero-bal mono">${formatMoney(state.walletBalance || 0)}</div>
+          <p class="wallet-hero-sub">Instant checkout deduction · Earn <strong>+10% bonus</strong> whenever you choose Store Credit on returns.</p>
+        </div>
+        <div class="wallet-hero-stats">
+          <div class="wallet-stat-box">
+            <span>Total Earned</span>
+            <strong class="mono">${formatMoney(totalCredited)}</strong>
+          </div>
+          <div class="wallet-stat-box">
+            <span>Total Redeemed</span>
+            <strong class="mono">${formatMoney(totalSpent)}</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-bar">
+          <h2 class="section-heading">Wallet Activity Ledger</h2>
+          <span class="section-caption">${ledger.length} transaction${ledger.length === 1 ? '' : 's'}</span>
+        </div>
+        ${
+          ledger.length === 0
+            ? `<div class="empty-state"><h3>No wallet transactions yet</h3><p>Your +10% Store Credit return bonuses and checkout redemptions will appear here.</p></div>`
+            : `<div class="wallet-ledger-list">
+                ${ledger
+                  .map(
+                    (tx) => `
+                  <div class="wallet-tx-row">
+                    <div>
+                      <div class="wallet-tx-title">${esc(tx.title)}</div>
+                      <div class="section-caption">${esc(tx.subtitle || '')} · ${formatDateOnly(tx.date)}</div>
+                    </div>
+                    <div class="wallet-tx-amt mono ${tx.type === 'CREDIT' ? 'is-credit' : 'is-debit'}">
+                      ${tx.type === 'CREDIT' ? '+' : '−'}${formatMoney(tx.amount)}
+                    </div>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>`
+        }
+      </section>
+    `;
+
+    document.getElementById('wallet-shop-now')?.addEventListener('click', () => {
+      state.customerTab = 'shop';
+      updateShellChrome();
+      renderCustomerPortal();
+    });
+  }
+
   function renderCustomerPortal() {
     const root = document.getElementById('portal-root');
     if (state.customerTab === 'shop') {
       renderShopHome(root);
+      return;
+    }
+    if (state.customerTab === 'wallet') {
+      renderCustomerWalletView(root);
       return;
     }
     const showOrders = state.customerTab === 'all' || state.customerTab === 'orders';
@@ -1528,9 +2168,13 @@
                 <span>Delivered ${formatDateOnly(order.deliveredDate)}</span>
                 <span>·</span>
                 <span class="mono">${formatMoney(order.totalAmount)}</span>
+                ${order.paymentMethod ? `<span>·</span><span class="badge badge-muted">${esc(order.paymentMethod)}</span>` : ''}
+                ${order.emiPlan ? `<span class="badge badge-success">${esc(order.emiPlan)}</span>` : ''}
+                ${order.storeCreditApplied > 0 ? `<span class="badge badge-success">Wallet −${formatWholeMoney(order.storeCreditApplied)}</span>` : ''}
               </div>
               <span>${order.orderItems.length} item${order.orderItems.length === 1 ? '' : 's'}</span>
             </div>
+            ${order.deliveryAddress ? `<div class="order-addr-strip">Delivered to: ${esc(order.deliveryAddress)}</div>` : ''}
             <div>
               ${order.orderItems
                 .map((item) => {
@@ -2028,12 +2672,14 @@
 
   async function loadAdminPortal() {
     try {
-      const [analytics, queue] = await Promise.all([
+      const [analytics, queue, walletsData] = await Promise.all([
         Api.getAdminAnalytics(),
-        Api.getAdminQueue(state.adminFilter),
+        Api.getAdminQueue(state.adminFilter === 'WALLETS' ? 'ALL' : state.adminFilter),
+        Api.getAdminWallets().catch(() => null),
       ]);
       state.adminAnalytics = analytics;
       state.adminQueue = Array.isArray(queue) ? queue : [];
+      state.adminWallets = walletsData;
       updateShellChrome();
       renderAdminPortal();
     } catch {
@@ -2049,6 +2695,13 @@
   async function applyAdminFilter(filterKey) {
     state.adminFilter = filterKey;
     state.adminSelectedIndex = -1;
+    if (filterKey === 'WALLETS') {
+      state.adminWallets = await Api.getAdminWallets().catch(() => state.adminWallets);
+      Charts.destroyCharts();
+      updateShellChrome();
+      renderAdminPortal();
+      return;
+    }
     const queue = await Api.getAdminQueue(state.adminFilter);
     state.adminQueue = Array.isArray(queue) ? queue : [];
     Charts.destroyCharts();
@@ -2056,8 +2709,83 @@
     renderAdminPortal();
   }
 
+  function renderAdminWalletsView(root) {
+    const data = state.adminWallets || { totalBalance: 0, customerCount: 0, wallets: [] };
+    const wallets = Array.isArray(data.wallets) ? data.wallets : [];
+    const activeWallets = wallets.filter((w) => Number(w.storeCreditBalance || 0) > 0).length;
+
+    root.innerHTML = `
+      <div class="page-header">
+        <h1 class="page-title">Customer Wallets &amp; Retained Credits</h1>
+        <div class="page-meta-inline" style="gap:10px;">
+          ${renderAiEngineBadge()}
+          <span class="mono">${wallets.length} customers</span>
+        </div>
+      </div>
+
+      <section class="kpi-strip" aria-label="Customer Wallet KPIs">
+        <div class="kpi-cell">
+          <div class="kpi-label">Total customer wallet pool</div>
+          <div class="kpi-value is-emerald tabular">${formatMoney(data.totalBalance || 0)}</div>
+          <div class="kpi-sub">Retained inside IntelliReturn</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Registered customers</div>
+          <div class="kpi-value tabular">${wallets.length}</div>
+          <div class="kpi-sub">Active @gmail.com accounts</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label">Funded wallets</div>
+          <div class="kpi-value tabular">${activeWallets}</div>
+          <div class="kpi-sub">Holding store credit &gt; ₹0</div>
+        </div>
+      </section>
+
+      <section class="surface">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Customer Name</th>
+                <th>Email</th>
+                <th class="col-num">Wallet Balance</th>
+                <th class="col-num">Orders</th>
+                <th class="col-num">RMAs</th>
+                <th class="col-num">Account Risk</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                wallets.length === 0
+                  ? `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--ink-muted);">No customer accounts found.</td></tr>`
+                  : wallets
+                      .map(
+                        (w) => `
+                  <tr>
+                    <td><strong>${esc(w.fullName)}</strong></td>
+                    <td class="mono">${esc(w.email)}</td>
+                    <td class="col-num mono"><strong style="color:#047857;">${formatMoney(w.storeCreditBalance || 0)}</strong></td>
+                    <td class="col-num tabular">${w.orderCount}</td>
+                    <td class="col-num tabular">${w.rmaCount}</td>
+                    <td class="col-num">${renderFraudScore(w.fraudRiskScore)}</td>
+                  </tr>
+                `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
+  }
+
   function renderAdminPortal() {
     const root = document.getElementById('portal-root');
+    if (state.adminFilter === 'WALLETS') {
+      renderAdminWalletsView(root);
+      return;
+    }
     const a = state.adminAnalytics || {
       pendingReviewCount: 0,
       aiAutoApprovalRate: 0,
@@ -3259,6 +3987,10 @@
     document.getElementById('btn-close-cart-drawer')?.addEventListener('click', closeCartDrawer);
     document.getElementById('cart-drawer-backdrop')?.addEventListener('click', (e) => {
       if (e.target.id === 'cart-drawer-backdrop') closeCartDrawer();
+    });
+    document.getElementById('btn-close-checkout')?.addEventListener('click', closeCheckoutModal);
+    document.getElementById('checkout-modal-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'checkout-modal-backdrop') closeCheckoutModal();
     });
 
     document.getElementById('btn-open-sidebar').addEventListener('click', openMobileSidebar);
