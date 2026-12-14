@@ -67,8 +67,63 @@ public class MySqlRmaRepository {
         "ALTER TABLE `orders` ADD COLUMN `store_credit_applied` DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER `delivery_address`");
     ensureColumn("orders", "net_payable",
         "ALTER TABLE `orders` ADD COLUMN `net_payable` DECIMAL(12, 2) NULL AFTER `store_credit_applied`");
+    ensureColumn("orders", "promo_code",
+        "ALTER TABLE `orders` ADD COLUMN `promo_code` VARCHAR(40) NULL AFTER `net_payable`");
+    ensureColumn("orders", "promo_discount",
+        "ALTER TABLE `orders` ADD COLUMN `promo_discount` DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER `promo_code`");
+    ensureReviewsTable();
     seedDefaultPersonasIfEmpty();
     syncExpandedLifestyleCatalog();
+  }
+
+  private void ensureReviewsTable() {
+    try {
+      jdbc.execute(
+          """
+          CREATE TABLE IF NOT EXISTS `product_reviews` (
+            `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+            `product_id` VARCHAR(64) NOT NULL,
+            `customer_id` VARCHAR(64) NOT NULL,
+            `customer_name` VARCHAR(120) NOT NULL,
+            `rating` INT NOT NULL,
+            `title` VARCHAR(180) NOT NULL,
+            `comment` TEXT NOT NULL,
+            `verified_purchase` TINYINT(1) NOT NULL DEFAULT 0,
+            `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX `idx_reviews_product_id` (`product_id`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          """
+      );
+      Integer cnt = jdbc.queryForObject("SELECT COUNT(*) FROM product_reviews", Integer.class);
+      if (cnt != null && cnt == 0) {
+        jdbc.update(
+            "INSERT INTO product_reviews (id, product_id, customer_id, customer_name, rating, title, comment, verified_purchase) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            "rev-1", "prod-zfold8-ultra", "usr-rahul", "Rahul Sharma", 5,
+            "Zero crease & insane 200MP camera",
+            "Upgraded from Fold6. Cover screen feels like a regular flagship and multi-window productivity is unmatched."
+        );
+        jdbc.update(
+            "INSERT INTO product_reviews (id, product_id, customer_id, customer_name, rating, title, comment, verified_purchase) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            "rev-2", "prod-iphone-16", "usr-rahul", "Rahul Sharma", 5,
+            "Battery easily lasts all day",
+            "Swapped Black for Ultramarine using 1-click Variant Exchange—super smooth delivery and camera control button is great."
+        );
+        jdbc.update(
+            "INSERT INTO product_reviews (id, product_id, customer_id, customer_name, rating, title, comment, verified_purchase) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            "rev-3", "prod-lg-wm9", "usr-rahul", "Rahul Sharma", 5,
+            "Whisper quiet even at 1400 RPM",
+            "Steam+ cycle gets stains out effortlessly. Delivery team installed it the very next day."
+        );
+        jdbc.update(
+            "INSERT INTO product_reviews (id, product_id, customer_id, customer_name, rating, title, comment, verified_purchase) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            "rev-4", "prod-zra-drs01", "usr-rahul", "Rahul Sharma", 4,
+            "Gorgeous silk drape, true to size",
+            "Color looks even richer in person. Love that size exchange is instant if needed."
+        );
+      }
+    } catch (Exception ignored) {
+      // Ignore in non-MySQL test contexts
+    }
   }
 
   private void syncExpandedLifestyleCatalog() {
@@ -523,6 +578,8 @@ public class MySqlRmaRepository {
       rec.deliveryAddress = o.get("delivery_address") != null ? String.valueOf(o.get("delivery_address")) : null;
       rec.storeCreditApplied = o.get("store_credit_applied") != null ? toDouble(o.get("store_credit_applied")) : 0.0;
       rec.netPayable = o.get("net_payable") != null ? toDouble(o.get("net_payable")) : rec.totalAmount;
+      rec.promoCode = o.get("promo_code") != null ? String.valueOf(o.get("promo_code")) : null;
+      rec.promoDiscount = o.get("promo_discount") != null ? toDouble(o.get("promo_discount")) : 0.0;
       rec.orderItems = byOrder.getOrDefault(rec.id, List.of());
       result.add(rec);
     }
@@ -583,12 +640,58 @@ public class MySqlRmaRepository {
       String emiPlan,
       String deliveryAddress,
       double storeCreditApplied,
-      double netPayable
+      double netPayable,
+      String promoCode,
+      double promoDiscount
   ) {
     jdbc.update(
-        "UPDATE orders SET payment_method = ?, emi_plan = ?, delivery_address = ?, store_credit_applied = ?, net_payable = ? WHERE id = ?",
-        paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable, orderId
+        "UPDATE orders SET payment_method = ?, emi_plan = ?, delivery_address = ?, store_credit_applied = ?, net_payable = ?, promo_code = ?, promo_discount = ? WHERE id = ?",
+        paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable, promoCode, promoDiscount, orderId
     );
+  }
+
+  public List<ProductReview> getProductReviews(String productId) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT id, product_id, customer_name, rating, title, comment, verified_purchase, created_at FROM product_reviews WHERE product_id = ? ORDER BY created_at DESC",
+        productId
+    );
+    List<ProductReview> out = new ArrayList<>();
+    for (Map<String, Object> r : rows) {
+      out.add(new ProductReview(
+          String.valueOf(r.get("id")),
+          String.valueOf(r.get("product_id")),
+          String.valueOf(r.get("customer_name")),
+          toInt(r.get("rating")),
+          String.valueOf(r.get("title")),
+          String.valueOf(r.get("comment")),
+          toBool(r.get("verified_purchase")),
+          toIsoString(r.get("created_at"))
+      ));
+    }
+    return out;
+  }
+
+  public ProductReview addProductReview(
+      String productId,
+      String customerId,
+      String customerName,
+      int rating,
+      String title,
+      String comment
+  ) {
+    Integer bought = jdbc.queryForObject(
+        "SELECT COUNT(*) FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.customer_id = ? AND oi.product_id = ?",
+        Integer.class,
+        customerId, productId
+    );
+    boolean verified = bought != null && bought > 0;
+    String id = "rev-" + UUID.randomUUID().toString().substring(0, 8);
+    int safeRating = Math.max(1, Math.min(5, rating));
+    jdbc.update(
+        "INSERT INTO product_reviews (id, product_id, customer_id, customer_name, rating, title, comment, verified_purchase) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        id, productId, customerId, customerName, safeRating, title, comment, verified ? 1 : 0
+    );
+    return new ProductReview(id, productId, customerName, safeRating, title, comment, verified, Instant.now().toString());
   }
 
   public List<CustomerWalletSummary> getAllCustomerWallets() {

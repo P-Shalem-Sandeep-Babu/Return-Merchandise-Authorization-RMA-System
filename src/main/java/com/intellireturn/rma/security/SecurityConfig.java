@@ -42,7 +42,7 @@ public class SecurityConfig {
         .authorizeHttpRequests(auth -> auth
             .requestMatchers(
                 "/", "/index.html", "/css/**", "/js/**", "/images/**", "/assets/**", "/src/assets/**",
-                "/api/health", "/api/bootstrap", "/api/auth/**", "/api/shop/products", "/api/uploads/**",
+                "/api/health", "/api/bootstrap", "/api/auth/**", "/api/shop/**", "/api/uploads/**",
                 "/api/docs", "/api/docs/**", "/api/openapi.json", "/swagger-ui/**", "/v3/api-docs/**"
             ).permitAll()
             .requestMatchers("/api/customer/rma/*/slip").hasAnyRole("CUSTOMER", "SUPPORT_AGENT", "ADMIN", "WAREHOUSE_OPS")

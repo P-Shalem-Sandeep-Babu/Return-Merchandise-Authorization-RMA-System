@@ -42,6 +42,76 @@ public class ShopAndCustomerController {
     return repo.getShopProducts();
   }
 
+  @GetMapping("/api/shop/products/{id}/reviews")
+  public Map<String, Object> getProductReviews(@PathVariable String id) {
+    List<ProductReview> reviews = repo.getProductReviews(id);
+    double avg = reviews.isEmpty()
+        ? 0.0
+        : RmaEngineService.round2(reviews.stream().mapToInt(ProductReview::rating).average().orElse(0.0));
+    return Map.of(
+        "averageRating", avg,
+        "totalReviews", reviews.size(),
+        "reviews", reviews
+    );
+  }
+
+  @PostMapping("/api/customer/products/{id}/reviews")
+  public ResponseEntity<ProductReview> postProductReview(
+      Authentication auth,
+      @PathVariable String id,
+      @RequestBody Map<String, Object> body
+  ) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    int rating = Integer.parseInt(String.valueOf(body.getOrDefault("rating", 5)));
+    String title = String.valueOf(body.getOrDefault("title", "")).trim();
+    String comment = String.valueOf(body.getOrDefault("comment", "")).trim();
+    if (title.isBlank() || comment.isBlank()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request", "Review headline and comment are required.");
+    }
+    ProductReview created = repo.addProductReview(id, customer.sub(), customer.fullName(), rating, title, comment);
+    return ResponseEntity.status(HttpStatus.CREATED).body(created);
+  }
+
+  @PostMapping("/api/shop/promo/validate")
+  public Map<String, Object> validatePromo(@RequestBody Map<String, Object> body) {
+    String code = String.valueOf(body.getOrDefault("code", "")).trim().toUpperCase(Locale.ROOT);
+    double subtotal = Math.max(0.0, Double.parseDouble(String.valueOf(body.getOrDefault("subtotal", 0))));
+    PromoResult res = evaluatePromoCode(code, subtotal);
+    if (!res.valid()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Promo Code", res.message());
+    }
+    return Map.of(
+        "valid", true,
+        "code", res.code(),
+        "discount", res.discount(),
+        "label", res.message()
+    );
+  }
+
+  private record PromoResult(boolean valid, String code, double discount, String message) {}
+
+  private PromoResult evaluatePromoCode(String rawCode, double subtotal) {
+    if (rawCode == null || rawCode.isBlank()) {
+      return new PromoResult(false, "", 0.0, "Enter a promo code.");
+    }
+    String code = rawCode.trim().toUpperCase(Locale.ROOT);
+    return switch (code) {
+      case "INTELLI10" -> new PromoResult(true, code,
+          RmaEngineService.round2(Math.min(2500.0, subtotal * 0.10)),
+          "10% Instant Discount (up to ₹2,500)");
+      case "HDFC10" -> new PromoResult(true, code,
+          RmaEngineService.round2(Math.min(3000.0, subtotal * 0.10)),
+          "10% HDFC Bank Instant Offer (up to ₹3,000)");
+      case "FIRST500" -> subtotal >= 3000
+          ? new PromoResult(true, code, 500.0, "Flat ₹500 Off on orders ₹3,000+")
+          : new PromoResult(false, code, 0.0, "FIRST500 requires minimum order of ₹3,000.");
+      case "SAVE1000" -> subtotal >= 20000
+          ? new PromoResult(true, code, 1000.0, "Flat ₹1,000 Off on orders ₹20,000+")
+          : new PromoResult(false, code, 0.0, "SAVE1000 requires minimum order of ₹20,000.");
+      default -> new PromoResult(false, code, 0.0, "Unknown promo code \"" + code + "\". Try INTELLI10, FIRST500, or SAVE1000.");
+    };
+  }
+
   @GetMapping("/api/customer/wallet")
   public Map<String, Object> getWallet(Authentication auth) {
     JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
@@ -109,6 +179,7 @@ public class ShopAndCustomerController {
     }
 
     boolean applyStoreCredit = Boolean.TRUE.equals(body.get("applyStoreCredit"));
+    String rawPromo = body.get("promoCode") != null ? String.valueOf(body.get("promoCode")).trim() : "";
     String paymentMethod = body.get("paymentMethod") != null && !String.valueOf(body.get("paymentMethod")).isBlank()
         ? String.valueOf(body.get("paymentMethod")).trim()
         : "UPI / Instant Pay";
@@ -120,24 +191,31 @@ public class ShopAndCustomerController {
         : "Flat 208, Whitefield Main Rd, Bengaluru 560066";
 
     OrderRecord created = repo.createCustomerOrder(customer.sub(), items);
+    PromoResult promo = rawPromo.isBlank() ? new PromoResult(false, "", 0.0, "") : evaluatePromoCode(rawPromo, created.totalAmount);
+    double promoDiscount = promo.valid() ? Math.min(created.totalAmount, promo.discount()) : 0.0;
+    double afterPromo = RmaEngineService.round2(Math.max(0.0, created.totalAmount - promoDiscount));
+
     double walletBalance = repo.getUserStoreCreditBalance(customer.sub());
     double storeCreditApplied = 0.0;
     double remainingStoreCredit = walletBalance;
-    if (applyStoreCredit && walletBalance > 0) {
-      storeCreditApplied = RmaEngineService.round2(Math.min(walletBalance, created.totalAmount));
+    if (applyStoreCredit && walletBalance > 0 && afterPromo > 0) {
+      storeCreditApplied = RmaEngineService.round2(Math.min(walletBalance, afterPromo));
       remainingStoreCredit = repo.adjustUserStoreCreditBalance(customer.sub(), -storeCreditApplied);
     }
 
-    double netPayable = RmaEngineService.round2(Math.max(0.0, created.totalAmount - storeCreditApplied));
+    double netPayable = RmaEngineService.round2(Math.max(0.0, afterPromo - storeCreditApplied));
     if (netPayable == 0.0 && storeCreditApplied > 0) {
       paymentMethod = "IntelliReturn Wallet";
       emiPlan = null;
     }
-    repo.updateOrderCheckoutMeta(created.id, paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable);
+    String savedPromo = promo.valid() ? promo.code() : null;
+    repo.updateOrderCheckoutMeta(created.id, paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable, savedPromo, promoDiscount);
 
     created.paymentMethod = paymentMethod;
     created.emiPlan = emiPlan;
     created.deliveryAddress = deliveryAddress;
+    created.promoCode = savedPromo;
+    created.promoDiscount = promoDiscount;
     created.storeCreditApplied = storeCreditApplied;
     created.netPayable = netPayable;
     created.remainingStoreCredit = remainingStoreCredit;

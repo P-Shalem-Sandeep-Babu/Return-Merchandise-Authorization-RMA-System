@@ -19,6 +19,14 @@
     shopSearch: '',
     shopCategory: 'ALL',
     shopSort: 'featured',
+    shopView: 'catalog', // 'catalog' | 'wishlist'
+    shopFilters: {
+      priceBucket: 'ALL',
+      brands: [],
+      minRating: 0,
+      noCostEmiOnly: false,
+      returnableOnly: false,
+    },
     heroSlide: 0,
     selectedVariants: {},
     cart: {},
@@ -491,7 +499,7 @@
             </div>
           </div>
 
-          <div class="store-search-box">
+          <div class="store-search-box" id="store-search-wrap">
             <select id="store-nav-cat-select" class="store-search-select" aria-label="Search category">
               ${categories
                 .map(
@@ -504,13 +512,15 @@
               type="search"
               id="store-nav-search"
               class="store-search-input"
-              placeholder="Search for MacBook Pro, iPhone 16, Galaxy Z Fold8, OnePlus 15R..."
+              placeholder="Search for Washing Machine, Cycle, Dress, MacBook, iPhone..."
               value="${esc(state.shopSearch)}"
+              autocomplete="off"
               aria-label="Search IntelliReturn store"
             />
             <button type="button" class="store-search-btn" id="store-nav-search-btn" aria-label="Search">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             </button>
+            <div class="store-search-suggest" id="store-search-suggest" hidden></div>
           </div>
 
           <div class="store-nav-right">
@@ -542,6 +552,10 @@
               </button>
             `
             }
+            <button type="button" class="store-nav-link ${state.shopView === 'wishlist' ? 'is-active' : ''}" id="store-btn-wishlist" title="Saved Wishlist">
+              <span class="store-nav-kicker">Saved</span>
+              <strong class="store-nav-strong">♥ Wishlist (${(state.wishlist || []).length})</strong>
+            </button>
             <button type="button" class="store-cart-btn" id="store-btn-cart">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/></svg>
               <span class="store-cart-count">${cartCount}</span>
@@ -580,20 +594,78 @@
       state.shopCategory = 'ALL';
       state.shopSearch = '';
       state.shopSort = 'featured';
+      state.shopView = 'catalog';
+      state.shopFilters = { priceBucket: 'ALL', brands: [], minRating: 0, noCostEmiOnly: false, returnableOnly: false };
       if (isCustomer) {
         state.customerTab = 'shop';
         updateShellChrome();
         renderCustomerPortal();
       } else {
+        renderStoreNavbar();
         renderShopHome(document.getElementById('portal-root'));
       }
     });
 
     const navSearch = document.getElementById('store-nav-search');
     const navCatSelect = document.getElementById('store-nav-cat-select');
+    const suggestBox = document.getElementById('store-search-suggest');
+
+    const renderSearchSuggestions = (rawQ) => {
+      if (!suggestBox) return;
+      const q = String(rawQ || '').trim().toLowerCase();
+      if (!q) {
+        suggestBox.hidden = true;
+        suggestBox.innerHTML = '';
+        return;
+      }
+      const matches = (state.shopProducts || [])
+        .filter((p) => {
+          const catOk = state.shopCategory === 'ALL' || p.category === state.shopCategory;
+          return (
+            catOk &&
+            (p.name.toLowerCase().includes(q) ||
+              (p.brand || '').toLowerCase().includes(q) ||
+              p.category.toLowerCase().includes(q) ||
+              p.sku.toLowerCase().includes(q))
+          );
+        })
+        .slice(0, 6);
+
+      if (matches.length === 0) {
+        suggestBox.innerHTML = `<div class="suggest-empty">No instant matches for "${esc(rawQ)}"</div>`;
+        suggestBox.hidden = false;
+        return;
+      }
+
+      suggestBox.innerHTML = matches
+        .map(
+          (p) => `
+          <button type="button" class="suggest-item" data-suggest-pdp="${esc(p.id)}">
+            <span class="suggest-thumb">${renderResilientImg(p.referenceImageUrl, p.name, p.sku)}</span>
+            <span class="suggest-meta">
+              <strong>${esc(p.name)}</strong>
+              <span>${esc(p.brand || p.category)} · ${esc(p.category)}</span>
+            </span>
+            <span class="suggest-price mono">${formatWholeMoney(p.price)}</span>
+          </button>
+        `
+        )
+        .join('');
+      suggestBox.hidden = false;
+
+      suggestBox.querySelectorAll('[data-suggest-pdp]').forEach((btn) => {
+        btn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          suggestBox.hidden = true;
+          openProductDetail(btn.dataset.suggestPdp);
+        });
+      });
+    };
+
     const applyStoreSearch = () => {
       state.shopSearch = navSearch ? navSearch.value : '';
       state.shopCategory = navCatSelect ? navCatSelect.value : 'ALL';
+      state.shopView = 'catalog';
       if (isCustomer && state.customerTab !== 'shop') {
         state.customerTab = 'shop';
         updateShellChrome();
@@ -604,12 +676,23 @@
     };
     navSearch?.addEventListener('input', () => {
       const pos = navSearch.selectionStart;
+      const val = navSearch.value;
       applyStoreSearch();
       const next = document.getElementById('store-nav-search');
       if (next) {
         next.focus();
         if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+        renderSearchSuggestions(val);
       }
+    });
+    navSearch?.addEventListener('focus', () => {
+      if (navSearch.value.trim()) renderSearchSuggestions(navSearch.value);
+    });
+    navSearch?.addEventListener('blur', () => {
+      setTimeout(() => {
+        const box = document.getElementById('store-search-suggest');
+        if (box) box.hidden = true;
+      }, 150);
     });
     navCatSelect?.addEventListener('change', applyStoreSearch);
     document.getElementById('store-nav-search-btn')?.addEventListener('click', applyStoreSearch);
@@ -638,6 +721,17 @@
       updateShellChrome();
       renderCustomerPortal();
     });
+    document.getElementById('store-btn-wishlist')?.addEventListener('click', () => {
+      state.shopView = 'wishlist';
+      if (isCustomer) {
+        state.customerTab = 'shop';
+        updateShellChrome();
+        renderCustomerPortal();
+      } else {
+        renderStoreNavbar();
+        renderShopHome(document.getElementById('portal-root'));
+      }
+    });
     document.getElementById('store-btn-cart')?.addEventListener('click', () => {
       openCartDrawer();
     });
@@ -645,6 +739,7 @@
     navBar.querySelectorAll('[data-nav-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.shopCategory = btn.dataset.navCat;
+        state.shopView = 'catalog';
         if (isCustomer) {
           state.customerTab = 'shop';
           updateShellChrome();
@@ -971,6 +1066,8 @@
     let selectedTenure = 6;
     let upiId = 'rahul.sharma@okhdfcbank';
     let applyWallet = Boolean(state.applyStoreCredit && Number(state.walletBalance || 0) > 0);
+    let promoInput = '';
+    let appliedPromo = null; // { code, discount, label }
 
     const emiPlans = [
       { months: 3, apr: 0, tag: 'No-Cost EMI' },
@@ -997,9 +1094,11 @@
       const subtotal = resolvedItems.reduce((s, i) => s + i.unitPrice * i.qty, 0);
       const mrpTotal = resolvedItems.reduce((s, i) => s + Math.max(i.mrp, i.unitPrice) * i.qty, 0);
       const savings = Math.max(0, mrpTotal - subtotal);
+      const promoDiscount = appliedPromo ? Math.min(subtotal, Number(appliedPromo.discount || 0)) : 0;
+      const afterPromo = Math.max(0, subtotal - promoDiscount);
       const walletAvail = Number(state.walletBalance || 0);
-      const walletUsed = applyWallet && walletAvail > 0 ? Math.min(walletAvail, subtotal) : 0;
-      const netPayable = Math.max(0, subtotal - walletUsed);
+      const walletUsed = applyWallet && walletAvail > 0 ? Math.min(walletAvail, afterPromo) : 0;
+      const netPayable = Math.max(0, afterPromo - walletUsed);
       const chosenPlan = emiPlans.find((p) => p.months === selectedTenure) || emiPlans[1];
       const emiCalc = calcEmiMonthly(netPayable, chosenPlan.months, chosenPlan.apr);
 
@@ -1167,8 +1266,21 @@
           <aside class="checkout-right">
             <div class="checkout-summary-card">
               <h3 class="checkout-summary-title">Order Price Details</h3>
+              <div class="checkout-promo-box">
+                <div class="checkout-promo-row">
+                  <input type="text" id="ck-promo-input" class="checkout-input" placeholder="Promo code (INTELLI10, FIRST500)" value="${esc(promoInput)}" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="ck-apply-promo">Apply</button>
+                </div>
+                <div class="checkout-promo-chips">
+                  ${['INTELLI10', 'FIRST500', 'SAVE1000', 'HDFC10']
+                    .map((c) => `<button type="button" class="promo-chip ${appliedPromo?.code === c ? 'active' : ''}" data-promo-chip="${c}">${c}</button>`)
+                    .join('')}
+                </div>
+                ${appliedPromo ? `<div class="checkout-promo-applied">Applied <strong>${esc(appliedPromo.code)}</strong>: ${esc(appliedPromo.label)} <button type="button" class="link-btn" id="ck-remove-promo" style="color:#B91C1C;">Remove</button></div>` : ''}
+              </div>
               <div class="cart-sum-row"><span>Price (${totalQty} item${totalQty > 1 ? 's' : ''})</span><span class="mono">${formatWholeMoney(mrpTotal)}</span></div>
               ${savings > 0 ? `<div class="cart-sum-row is-credit"><span>Store Discount</span><span class="mono">−${formatWholeMoney(savings)}</span></div>` : ''}
+              ${promoDiscount > 0 ? `<div class="cart-sum-row is-credit"><span>Promo (${esc(appliedPromo.code)})</span><span class="mono">−${formatMoney(promoDiscount)}</span></div>` : ''}
               <div class="cart-sum-row"><span>Delivery Charges</span><span class="is-credit">FREE</span></div>
               ${walletUsed > 0 ? `<div class="cart-sum-row is-credit"><span>IntelliReturn Wallet</span><span class="mono">−${formatMoney(walletUsed)}</span></div>` : ''}
               <div class="cart-sum-row is-total"><span>Total Payable</span><span class="mono">${formatMoney(netPayable)}</span></div>
@@ -1217,6 +1329,31 @@
       document.getElementById('ck-upi-id')?.addEventListener('input', (e) => {
         upiId = e.target.value;
       });
+      document.getElementById('ck-promo-input')?.addEventListener('input', (e) => {
+        promoInput = e.target.value;
+      });
+      const tryApplyPromo = async (codeToTry) => {
+        const clean = String(codeToTry || '').trim().toUpperCase();
+        if (!clean) return;
+        promoInput = clean;
+        try {
+          const res = await Api.validatePromoCode(clean, subtotal);
+          appliedPromo = { code: res.code, discount: res.discount, label: res.label };
+          showToast(`Promo ${res.code} applied (−${formatMoney(res.discount)})!`, 'success');
+          renderCheckout();
+        } catch {
+          // handled by api.js
+        }
+      };
+      document.getElementById('ck-apply-promo')?.addEventListener('click', () => tryApplyPromo(promoInput));
+      body.querySelectorAll('[data-promo-chip]').forEach((b) => {
+        b.addEventListener('click', () => tryApplyPromo(b.dataset.promoChip));
+      });
+      document.getElementById('ck-remove-promo')?.addEventListener('click', () => {
+        appliedPromo = null;
+        promoInput = '';
+        renderCheckout();
+      });
 
       document.getElementById('ck-confirm-pay')?.addEventListener('click', async (ev) => {
         const btn = ev.currentTarget;
@@ -1249,6 +1386,7 @@
             resolvedItems.map((i) => ({ productId: i.productId, variantId: i.variantId, quantity: i.qty })),
             {
               applyStoreCredit: applyWallet,
+              promoCode: appliedPromo ? appliedPromo.code : null,
               paymentMethod: payLabel,
               emiPlan: emiStr,
               deliveryAddress: chosenAddr,
@@ -1313,6 +1451,24 @@
 
     let activeVariant = getActiveVariant(prod);
     let activeImgIdx = 0;
+    let pdpPincode = '560066';
+    let pdpPinStatus = 'Delivery by Tomorrow, 10 PM · FREE Express · Cash on Delivery available';
+    let reviewState = { loading: true, averageRating: 0, totalReviews: 0, reviews: [] };
+
+    Api.getProductReviews(prod.id)
+      .then((res) => {
+        reviewState = {
+          loading: false,
+          averageRating: Number(res?.averageRating || 0),
+          totalReviews: Number(res?.totalReviews || 0),
+          reviews: Array.isArray(res?.reviews) ? res.reviews : [],
+        };
+        if (!backdrop.hidden) renderPdp();
+      })
+      .catch(() => {
+        reviewState.loading = false;
+        if (!backdrop.hidden) renderPdp();
+      });
 
     function renderPdp() {
       const variants = Array.isArray(prod.variants) ? prod.variants : [];
@@ -1404,6 +1560,25 @@
             </span>
           </div>
           ${prod.description ? `<p class="pdp-desc">${esc(prod.description)}</p>` : ''}
+
+          <!-- Bank & Coupon Offers -->
+          <div class="pdp-offers-box">
+            <div class="pdp-label">Available Bank &amp; Promo Offers</div>
+            <div class="pdp-offer-item"><span class="badge badge-success">Code INTELLI10</span> 10% Instant Discount up to ₹2,500 at checkout</div>
+            <div class="pdp-offer-item"><span class="badge badge-success">Code HDFC10</span> 10% Instant Off with HDFC Bank Cards &amp; EMI</div>
+            <div class="pdp-offer-item"><span class="badge badge-muted">No-Cost EMI</span> Starting ${formatWholeMoney(Math.round(unitPrice / 6))}/mo (6 Months)</div>
+          </div>
+
+          <!-- Pincode Serviceability Checker -->
+          <div class="pdp-pincode-box">
+            <div class="pdp-label">Check Delivery &amp; COD Serviceability</div>
+            <div class="pdp-pin-row">
+              <input type="text" id="pdp-pin-input" class="checkout-input" maxlength="6" placeholder="Enter 6-digit pincode" value="${esc(pdpPincode)}" />
+              <button type="button" class="btn btn-secondary btn-sm" id="pdp-pin-check">Check</button>
+            </div>
+            <div class="pdp-pin-msg">${esc(pdpPinStatus)}</div>
+          </div>
+
           ${variantsHtml}
           ${specsHtml}
           <div class="pdp-buy-row">
@@ -1412,6 +1587,60 @@
             </select>
             <button type="button" class="btn btn-secondary" id="pdp-add-bag" ${outOfStock ? 'disabled' : ''}>Add to Bag</button>
             <button type="button" class="btn btn-primary" id="pdp-buy-now" ${outOfStock ? 'disabled' : ''}>Buy Now</button>
+          </div>
+
+          <!-- Verified Customer Reviews -->
+          <div class="pdp-reviews-box">
+            <div class="pdp-reviews-head">
+              <div class="pdp-label" style="margin:0;">Customer Reviews (${reviewState.totalReviews})</div>
+              ${reviewState.totalReviews > 0 ? `<span class="ecom-rating-pill">${reviewState.averageRating} ★</span>` : ''}
+            </div>
+            ${
+              reviewState.loading
+                ? `<div class="section-caption">Loading reviews...</div>`
+                : reviewState.reviews.length === 0
+                  ? `<div class="section-caption">No reviews yet. Be the first verified buyer to review this item!</div>`
+                  : `<div class="pdp-reviews-list">
+                      ${reviewState.reviews
+                        .slice(0, 4)
+                        .map(
+                          (rv) => `
+                        <div class="pdp-review-card">
+                          <div class="pdp-rev-top">
+                            <span class="ecom-rating-pill">${rv.rating} ★</span>
+                            <strong>${esc(rv.title)}</strong>
+                            ${rv.verifiedPurchase ? `<span class="badge badge-success">Verified Buyer</span>` : ''}
+                          </div>
+                          <p class="pdp-rev-body">${esc(rv.comment)}</p>
+                          <div class="section-caption">${esc(rv.customerName)} · ${formatDateOnly(rv.createdAt)}</div>
+                        </div>
+                      `
+                        )
+                        .join('')}
+                    </div>`
+            }
+            ${
+              state.user && state.user.role === 'CUSTOMER'
+                ? `
+              <form id="pdp-review-form" class="pdp-review-form">
+                <div class="pdp-rev-form-row">
+                  <select id="pdp-rev-rating" class="ecom-sort-select" aria-label="Rating">
+                    <option value="5">5 ★ Excellent</option>
+                    <option value="4">4 ★ Very Good</option>
+                    <option value="3">3 ★ Good</option>
+                    <option value="2">2 ★ Fair</option>
+                    <option value="1">1 ★ Poor</option>
+                  </select>
+                  <input type="text" id="pdp-rev-title" class="checkout-input" placeholder="Review headline..." required />
+                </div>
+                <div class="pdp-rev-form-row">
+                  <input type="text" id="pdp-rev-comment" class="checkout-input" placeholder="Share your experience with this product..." required />
+                  <button type="submit" class="btn btn-primary btn-sm">Post</button>
+                </div>
+              </form>
+            `
+                : `<div class="section-caption" style="margin-top:6px;">Sign in with a <code class="mono">@gmail.com</code> account to write a verified review.</div>`
+            }
           </div>
         </div>
       `;
@@ -1452,6 +1681,40 @@
         await checkoutCartItems([
           { productId: prod.id, variantId: activeVariant ? activeVariant.id : undefined, quantity: qty },
         ]);
+      });
+
+      document.getElementById('pdp-pin-check')?.addEventListener('click', () => {
+        const raw = String(document.getElementById('pdp-pin-input')?.value || '').trim();
+        if (!/^\d{6}$/.test(raw)) {
+          showToast('Enter a valid 6-digit Indian pincode.', 'warning');
+          return;
+        }
+        pdpPincode = raw;
+        const metro = raw.startsWith('56') || raw.startsWith('40') || raw.startsWith('11') || raw.startsWith('60') || raw.startsWith('50');
+        pdpPinStatus = metro
+          ? `Delivery by Tomorrow, 10 PM to ${raw} · FREE Express · Cash on Delivery available`
+          : `Delivery in 2–3 days to ${raw} · FREE Standard Shipping · Prepaid & COD available`;
+        renderPdp();
+      });
+
+      document.getElementById('pdp-review-form')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const rating = Number(document.getElementById('pdp-rev-rating')?.value || 5);
+        const title = String(document.getElementById('pdp-rev-title')?.value || '').trim();
+        const comment = String(document.getElementById('pdp-rev-comment')?.value || '').trim();
+        if (!title || !comment) return;
+        try {
+          const created = await Api.postProductReview(prod.id, { rating, title, comment });
+          reviewState.reviews = [created, ...(reviewState.reviews || [])];
+          reviewState.totalReviews = reviewState.reviews.length;
+          reviewState.averageRating = Number(
+            (reviewState.reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / reviewState.totalReviews).toFixed(2)
+          );
+          showToast('Review posted!', 'success');
+          renderPdp();
+        } catch {
+          // handled by api.js
+        }
       });
     }
 
@@ -1597,7 +1860,76 @@
     `;
   }
 
+  function renderWishlistView(root) {
+    const products = state.shopProducts || [];
+    const wishedIds = state.wishlist || [];
+    const wishedProds = wishedIds.map((id) => products.find((p) => p.id === id)).filter(Boolean);
+
+    root.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">My Wishlist (${wishedProds.length})</h1>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="wish-back-shop">← Continue Shopping</button>
+      </div>
+      ${
+        wishedProds.length === 0
+          ? `<div class="empty-state"><h3>Your wishlist is empty</h3><p>Click the heart icon on any smartphone, cycle, dress, or appliance to save it for later.</p><button type="button" class="btn-ecom-buy" id="wish-explore-btn" style="margin-top:10px;">Explore Catalog</button></div>`
+          : `<section class="ecom-shelf"><div class="ecom-grid">${wishedProds.map(renderShopProductCard).join('')}</div></section>`
+      }
+    `;
+
+    const backToShop = () => {
+      state.shopView = 'catalog';
+      renderStoreNavbar();
+      renderShopHome(root);
+    };
+    document.getElementById('wish-back-shop')?.addEventListener('click', backToShop);
+    document.getElementById('wish-explore-btn')?.addEventListener('click', backToShop);
+
+    root.querySelectorAll('[data-open-pdp]').forEach((el) => {
+      el.addEventListener('click', () => openProductDetail(el.dataset.openPdp));
+    });
+    root.querySelectorAll('[data-pick-variant]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [pid, vid] = btn.dataset.pickVariant.split('::');
+        state.selectedVariants[pid] = vid;
+        renderWishlistView(root);
+      });
+    });
+    root.querySelectorAll('[data-add-cart]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cartKey = btn.dataset.addCart;
+        state.cart[cartKey] = (state.cart[cartKey] || 0) + 1;
+        showToast('Moved to shopping cart!', 'success');
+        renderStoreNavbar();
+        renderWishlistView(root);
+      });
+    });
+    root.querySelectorAll('[data-buy-now]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const [productId, variantId] = btn.dataset.buyNow.split('::');
+        await checkoutCartItems([{ productId, variantId: variantId || undefined, quantity: 1 }]);
+      });
+    });
+    root.querySelectorAll('[data-toggle-wish]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const pid = btn.dataset.toggleWish;
+        state.wishlist = (state.wishlist || []).filter((id) => id !== pid);
+        try { localStorage.setItem('ir_wishlist', JSON.stringify(state.wishlist)); } catch {}
+        showToast('Removed from Wishlist.', 'info');
+        renderStoreNavbar();
+        renderWishlistView(root);
+      });
+    });
+  }
+
   function renderShopHome(root) {
+    if (state.shopView === 'wishlist') {
+      renderWishlistView(root);
+      return;
+    }
     const products = state.shopProducts || [];
     const rawCats = Array.from(new Set(products.map((p) => p.category)));
     const categoryOrder = ['Smartphones', 'Appliances', 'Sports & Cycles', 'Fashion & Dresses', 'Wearables', 'Laptops', 'Displays', 'Audio Hardware', 'Peripherals', 'Accessories', 'Personal Hygiene'];
@@ -1609,7 +1941,15 @@
     const categories = ['ALL', ...rawCats];
 
     const query = state.shopSearch.trim().toLowerCase();
-    let filtered = products.filter((p) => {
+    const f = state.shopFilters || { priceBucket: 'ALL', brands: [], minRating: 0, noCostEmiOnly: false, returnableOnly: false };
+    const hasActiveFilters =
+      f.priceBucket !== 'ALL' ||
+      (Array.isArray(f.brands) && f.brands.length > 0) ||
+      f.minRating > 0 ||
+      f.noCostEmiOnly ||
+      f.returnableOnly;
+
+    const baseCategoryMatches = products.filter((p) => {
       const catOk = state.shopCategory === 'ALL' || p.category === state.shopCategory;
       const qOk =
         !query ||
@@ -1618,6 +1958,22 @@
         p.category.toLowerCase().includes(query) ||
         p.sku.toLowerCase().includes(query);
       return catOk && qOk;
+    });
+
+    const availableBrands = Array.from(new Set(baseCategoryMatches.map((p) => p.brand).filter(Boolean))).sort();
+
+    let filtered = baseCategoryMatches.filter((p) => {
+      const activeVar = getActiveVariant(p);
+      const price = activeVar ? Number(activeVar.price) : Number(p.price);
+      if (f.priceBucket === 'UNDER_10K' && price >= 10000) return false;
+      if (f.priceBucket === '10K_35K' && (price < 10000 || price > 35000)) return false;
+      if (f.priceBucket === '35K_75K' && (price <= 35000 || price > 75000)) return false;
+      if (f.priceBucket === 'ABOVE_75K' && price <= 75000) return false;
+      if (Array.isArray(f.brands) && f.brands.length > 0 && !f.brands.includes(p.brand)) return false;
+      if (f.minRating > 0 && Number(getProductRating(p).stars) < f.minRating) return false;
+      if (f.noCostEmiOnly && price < 3000) return false;
+      if (f.returnableOnly && !p.isReturnable) return false;
+      return true;
     });
 
     if (state.shopSort === 'price_asc') {
@@ -1700,10 +2056,89 @@
       .join('');
 
     const showShowcaseSections =
-      state.shopCategory === 'ALL' && !query && state.shopSort === 'featured';
+      state.shopCategory === 'ALL' && !query && state.shopSort === 'featured' && !hasActiveFilters;
+
+    const filterSidebarHtml = `
+      <aside class="ecom-filter-rail" aria-label="Product Filters">
+        <div class="filter-rail-head">
+          <strong>Filters</strong>
+          ${hasActiveFilters ? `<button type="button" class="link-btn" id="btn-clear-shop-filters">Clear All</button>` : ''}
+        </div>
+
+        <div class="filter-group">
+          <div class="filter-group-title">Price</div>
+          ${[
+            { key: 'ALL', label: 'All Prices' },
+            { key: 'UNDER_10K', label: 'Under ₹10,000' },
+            { key: '10K_35K', label: '₹10,000 – ₹35,000' },
+            { key: '35K_75K', label: '₹35,000 – ₹75,000' },
+            { key: 'ABOVE_75K', label: 'Above ₹75,000' },
+          ]
+            .map(
+              (b) => `
+            <label class="filter-check-row">
+              <input type="radio" name="flt-price" value="${b.key}" ${f.priceBucket === b.key ? 'checked' : ''} />
+              <span>${b.label}</span>
+            </label>
+          `
+            )
+            .join('')}
+        </div>
+
+        ${
+          availableBrands.length > 1
+            ? `
+          <div class="filter-group">
+            <div class="filter-group-title">Brand</div>
+            ${availableBrands
+              .map(
+                (br) => `
+              <label class="filter-check-row">
+                <input type="checkbox" data-flt-brand="${esc(br)}" ${(f.brands || []).includes(br) ? 'checked' : ''} />
+                <span>${esc(br)}</span>
+              </label>
+            `
+              )
+              .join('')}
+          </div>
+        `
+            : ''
+        }
+
+        <div class="filter-group">
+          <div class="filter-group-title">Customer Rating</div>
+          ${[
+            { val: 0, label: 'All Ratings' },
+            { val: 4.7, label: '4.7★ & above' },
+            { val: 4.5, label: '4.5★ & above' },
+          ]
+            .map(
+              (r) => `
+            <label class="filter-check-row">
+              <input type="radio" name="flt-rating" value="${r.val}" ${Number(f.minRating) === r.val ? 'checked' : ''} />
+              <span>${r.label}</span>
+            </label>
+          `
+            )
+            .join('')}
+        </div>
+
+        <div class="filter-group">
+          <div class="filter-group-title">Benefits</div>
+          <label class="filter-check-row">
+            <input type="checkbox" id="flt-emi" ${f.noCostEmiOnly ? 'checked' : ''} />
+            <span>No-Cost EMI Eligible</span>
+          </label>
+          <label class="filter-check-row">
+            <input type="checkbox" id="flt-returnable" ${f.returnableOnly ? 'checked' : ''} />
+            <span>AI Return Protected</span>
+          </label>
+        </div>
+      </aside>
+    `;
 
     let catalogSectionsHtml = '';
-    if (filtered.length === 0) {
+    if (filtered.length === 0 && showShowcaseSections) {
       catalogSectionsHtml = `<div class="empty-state"><h3>No matching products</h3><p>Try clearing your search or selecting another category.</p></div>`;
     } else if (showShowcaseSections) {
       const phones = filtered.filter((p) => p.category === 'Smartphones');
@@ -1767,15 +2202,23 @@
       `;
     } else {
       catalogSectionsHtml = `
-        <section class="ecom-shelf">
-          <div class="ecom-shelf-head">
-            <div>
-              <h2 class="ecom-shelf-title">${esc(state.shopCategory === 'ALL' ? 'Search Results' : state.shopCategory)} (${filtered.length})</h2>
-              <p class="ecom-shelf-sub">${query ? `Showing matches for "${esc(state.shopSearch)}"` : 'Sorted catalog view'}</p>
+        <div class="ecom-browse-layout">
+          ${filterSidebarHtml}
+          <section class="ecom-shelf" style="margin-top:0;">
+            <div class="ecom-shelf-head">
+              <div>
+                <h2 class="ecom-shelf-title">${esc(state.shopCategory === 'ALL' ? 'Filtered Catalog' : state.shopCategory)} (${filtered.length})</h2>
+                <p class="ecom-shelf-sub">${query ? `Showing matches for "${esc(state.shopSearch)}"` : 'Refined by selected filters'}</p>
+              </div>
+              ${hasActiveFilters ? `<button type="button" class="link-btn" id="btn-reset-filters-inline">Reset Filters</button>` : ''}
             </div>
-          </div>
-          <div class="ecom-grid">${filtered.map(renderShopProductCard).join('')}</div>
-        </section>
+            ${
+              filtered.length === 0
+                ? `<div class="empty-state"><h3>No products match these filters</h3><p>Try widening your price range or clearing brand filters.</p></div>`
+                : `<div class="ecom-grid">${filtered.map(renderShopProductCard).join('')}</div>`
+            }
+          </section>
+        </div>
       `;
     }
 
@@ -2006,6 +2449,7 @@
         }
         state.wishlist = Array.from(cur);
         try { localStorage.setItem('ir_wishlist', JSON.stringify(state.wishlist)); } catch {}
+        renderStoreNavbar();
         renderShopHome(root);
       });
     });
@@ -2014,6 +2458,43 @@
       state.shopSort = e.target.value;
       renderShopHome(root);
     });
+
+    root.querySelectorAll('input[name="flt-price"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        state.shopFilters.priceBucket = r.value;
+        renderShopHome(root);
+      });
+    });
+    root.querySelectorAll('[data-flt-brand]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const br = cb.dataset.fltBrand;
+        const set = new Set(state.shopFilters.brands || []);
+        if (cb.checked) set.add(br);
+        else set.delete(br);
+        state.shopFilters.brands = Array.from(set);
+        renderShopHome(root);
+      });
+    });
+    root.querySelectorAll('input[name="flt-rating"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        state.shopFilters.minRating = Number(r.value || 0);
+        renderShopHome(root);
+      });
+    });
+    document.getElementById('flt-emi')?.addEventListener('change', (e) => {
+      state.shopFilters.noCostEmiOnly = Boolean(e.target.checked);
+      renderShopHome(root);
+    });
+    document.getElementById('flt-returnable')?.addEventListener('change', (e) => {
+      state.shopFilters.returnableOnly = Boolean(e.target.checked);
+      renderShopHome(root);
+    });
+    const resetFiltersFn = () => {
+      state.shopFilters = { priceBucket: 'ALL', brands: [], minRating: 0, noCostEmiOnly: false, returnableOnly: false };
+      renderShopHome(root);
+    };
+    document.getElementById('btn-clear-shop-filters')?.addEventListener('click', resetFiltersFn);
+    document.getElementById('btn-reset-filters-inline')?.addEventListener('click', resetFiltersFn);
 
     root.querySelectorAll('[data-shop-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {

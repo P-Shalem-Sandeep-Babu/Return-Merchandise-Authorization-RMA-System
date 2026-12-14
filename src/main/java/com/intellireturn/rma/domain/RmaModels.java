@@ -98,10 +98,23 @@ public final class RmaModels {
     public String paymentMethod;
     public String emiPlan;
     public String deliveryAddress;
+    public String promoCode;
+    public Double promoDiscount;
     public Double storeCreditApplied;
     public Double netPayable;
     public Double remainingStoreCredit;
   }
+
+  public record ProductReview(
+      String id,
+      String productId,
+      String customerName,
+      int rating,
+      String title,
+      String comment,
+      boolean verifiedPurchase,
+      String createdAt
+  ) {}
 
   public record CustomerWalletSummary(
       String id,

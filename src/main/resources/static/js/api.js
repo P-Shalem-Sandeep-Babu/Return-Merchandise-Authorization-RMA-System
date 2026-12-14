@@ -185,12 +185,19 @@
 
     // Storefront & Portal A: Customer
     getShopProducts: () => request('/api/shop/products', { skipAuth: true }),
+    getProductReviews: (productId) =>
+      request(`/api/shop/products/${encodeURIComponent(productId)}/reviews`, { skipAuth: true }),
+    postProductReview: (productId, payload) =>
+      request(`/api/customer/products/${encodeURIComponent(productId)}/reviews`, { method: 'POST', body: payload }),
+    validatePromoCode: (code, subtotal) =>
+      request('/api/shop/promo/validate', { method: 'POST', body: { code, subtotal }, skipAuth: true }),
     placeCustomerOrder: (items, checkoutOpts = {}) =>
       request('/api/customer/orders', {
         method: 'POST',
         body: {
           items,
           applyStoreCredit: Boolean(checkoutOpts.applyStoreCredit),
+          promoCode: checkoutOpts.promoCode || null,
           paymentMethod: checkoutOpts.paymentMethod || 'UPI / Instant Pay',
           emiPlan: checkoutOpts.emiPlan || null,
           deliveryAddress: checkoutOpts.deliveryAddress || null,
