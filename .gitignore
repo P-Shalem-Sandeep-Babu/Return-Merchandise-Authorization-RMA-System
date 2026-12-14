@@ -6,5 +6,8 @@ dist/
 coverage/
 .DS_Store
 *.log
+*.pptx
+*.ppt
+*.txt
 .env*
 !.env.example
