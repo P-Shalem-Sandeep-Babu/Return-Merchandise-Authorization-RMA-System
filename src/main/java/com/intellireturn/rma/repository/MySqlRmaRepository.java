@@ -71,9 +71,99 @@ public class MySqlRmaRepository {
         "ALTER TABLE `orders` ADD COLUMN `promo_code` VARCHAR(40) NULL AFTER `net_payable`");
     ensureColumn("orders", "promo_discount",
         "ALTER TABLE `orders` ADD COLUMN `promo_discount` DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER `promo_code`");
+    ensureColumn("orders", "tracking_number",
+        "ALTER TABLE `orders` ADD COLUMN `tracking_number` VARCHAR(64) NULL AFTER `status`");
+    ensureOrdersStatusEnum();
     ensureReviewsTable();
+    ensureAddressesTable();
+    ensureNotificationsTable();
     seedDefaultPersonasIfEmpty();
     syncExpandedLifestyleCatalog();
+  }
+
+  private void ensureNotificationsTable() {
+    try {
+      jdbc.execute(
+          """
+          CREATE TABLE IF NOT EXISTS `user_notifications` (
+            `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+            `user_id` VARCHAR(64) NOT NULL,
+            `title` VARCHAR(160) NOT NULL,
+            `message` VARCHAR(400) NOT NULL,
+            `category` VARCHAR(40) NOT NULL DEFAULT 'INFO',
+            `target_tab` VARCHAR(40) NULL,
+            `is_read` TINYINT(1) NOT NULL DEFAULT 0,
+            `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX `idx_user_notif_user_id` (`user_id`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          """
+      );
+      Integer cnt = jdbc.queryForObject("SELECT COUNT(*) FROM user_notifications", Integer.class);
+      if (cnt != null && cnt == 0) {
+        jdbc.update(
+            "INSERT INTO user_notifications (id, user_id, title, message, category, target_tab, is_read) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            "notif-rahul-1", "usr-rahul", "Welcome to IntelliReturn",
+            "Your Store Credit Wallet and 1-Click Variant Exchange are active on all eligible orders.",
+            "SUCCESS", "wallet"
+        );
+        jdbc.update(
+            "INSERT INTO user_notifications (id, user_id, title, message, category, target_tab, is_read) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            "notif-priya-1", "usr-priya", "2 High-Risk Claims Pending",
+            "Gemini 2.5 Flash flagged high-risk claims in the Support Operations triage queue.",
+            "WARN", "queue"
+        );
+      }
+    } catch (Exception ignored) {
+      // Ignore in non-MySQL test contexts
+    }
+  }
+
+  private void ensureOrdersStatusEnum() {
+    try {
+      jdbc.execute(
+          "ALTER TABLE `orders` MODIFY COLUMN `status` ENUM('PLACED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED', 'PARTIALLY_RETURNED', 'RETURNED') NOT NULL DEFAULT 'DELIVERED'"
+      );
+    } catch (Exception ignored) {
+      // Ignore in non-MySQL test contexts
+    }
+  }
+
+  private void ensureAddressesTable() {
+    try {
+      jdbc.execute(
+          """
+          CREATE TABLE IF NOT EXISTS `user_addresses` (
+            `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+            `user_id` VARCHAR(64) NOT NULL,
+            `label` VARCHAR(60) NOT NULL,
+            `recipient_name` VARCHAR(120) NOT NULL,
+            `phone` VARCHAR(30) NOT NULL,
+            `address_line` VARCHAR(300) NOT NULL,
+            `city` VARCHAR(80) NOT NULL,
+            `state_name` VARCHAR(80) NOT NULL,
+            `pincode` VARCHAR(16) NOT NULL,
+            `is_default` TINYINT(1) NOT NULL DEFAULT 0,
+            `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX `idx_user_addresses_user_id` (`user_id`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          """
+      );
+      Integer cnt = jdbc.queryForObject("SELECT COUNT(*) FROM user_addresses WHERE user_id = 'usr-rahul'", Integer.class);
+      if (cnt != null && cnt == 0) {
+        jdbc.update(
+            "INSERT INTO user_addresses (id, user_id, label, recipient_name, phone, address_line, city, state_name, pincode, is_default) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+            "addr-rahul-home", "usr-rahul", "Home", "Rahul Sharma", "+91 98450 11223",
+            "Flat 208, Whitefield Main Rd, Prestige Shantiniketan", "Bengaluru", "Karnataka", "560066"
+        );
+        jdbc.update(
+            "INSERT INTO user_addresses (id, user_id, label, recipient_name, phone, address_line, city, state_name, pincode, is_default) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            "addr-rahul-work", "usr-rahul", "Office", "Rahul Sharma", "+91 98450 11223",
+            "Tower B, 5th Floor, Ecospace Business Park, Bellandur", "Bengaluru", "Karnataka", "560103"
+        );
+      }
+    } catch (Exception ignored) {
+      // Ignore in non-MySQL test contexts
+    }
   }
 
   private void ensureReviewsTable() {
@@ -445,11 +535,12 @@ public class MySqlRmaRepository {
     String todayIso = LocalDate.now().toString();
     String orderId = "ord-" + UUID.randomUUID().toString().substring(0, 6);
     String orderNumber = "ORD-2026-" + (1000 + new Random().nextInt(9000));
+    String trackingNumber = "DLV-IND-" + (100000 + new Random().nextInt(900000));
     totalAmount = RmaEngineService.round2(totalAmount);
 
     jdbc.update(
-        "INSERT INTO orders (id, order_number, customer_id, delivered_date, total_amount, status) VALUES (?, ?, ?, ?, ?, 'DELIVERED')",
-        orderId, orderNumber, customerId, todayIso, totalAmount
+        "INSERT INTO orders (id, order_number, customer_id, delivered_date, total_amount, status, tracking_number) VALUES (?, ?, ?, ?, ?, 'PLACED', ?)",
+        orderId, orderNumber, customerId, todayIso, totalAmount, trackingNumber
     );
 
     for (OrderItemRecord item : orderItems) {
@@ -467,6 +558,8 @@ public class MySqlRmaRepository {
     ord.customerId = customerId;
     ord.deliveredDate = todayIso;
     ord.totalAmount = totalAmount;
+    ord.status = "PLACED";
+    ord.trackingNumber = trackingNumber;
     ord.orderItems = orderItems;
     return ord;
   }
@@ -567,20 +660,7 @@ public class MySqlRmaRepository {
 
     List<OrderRecord> result = new ArrayList<>();
     for (Map<String, Object> o : orderRows) {
-      OrderRecord rec = new OrderRecord();
-      rec.id = String.valueOf(o.get("id"));
-      rec.orderNumber = String.valueOf(o.get("order_number"));
-      rec.customerId = String.valueOf(o.get("customer_id"));
-      rec.deliveredDate = String.valueOf(o.get("delivered_date")).substring(0, 10);
-      rec.totalAmount = toDouble(o.get("total_amount"));
-      rec.paymentMethod = o.get("payment_method") != null ? String.valueOf(o.get("payment_method")) : null;
-      rec.emiPlan = o.get("emi_plan") != null ? String.valueOf(o.get("emi_plan")) : null;
-      rec.deliveryAddress = o.get("delivery_address") != null ? String.valueOf(o.get("delivery_address")) : null;
-      rec.storeCreditApplied = o.get("store_credit_applied") != null ? toDouble(o.get("store_credit_applied")) : 0.0;
-      rec.netPayable = o.get("net_payable") != null ? toDouble(o.get("net_payable")) : rec.totalAmount;
-      rec.promoCode = o.get("promo_code") != null ? String.valueOf(o.get("promo_code")) : null;
-      rec.promoDiscount = o.get("promo_discount") != null ? toDouble(o.get("promo_discount")) : 0.0;
-      rec.orderItems = byOrder.getOrDefault(rec.id, List.of());
+      OrderRecord rec = mapOrderRecord(o, byOrder.getOrDefault(String.valueOf(o.get("id")), List.of()));
       result.add(rec);
     }
     return result;
@@ -597,14 +677,110 @@ public class MySqlRmaRepository {
         "SELECT * FROM order_items WHERE order_id = ?",
         orderId
     );
+    return mapOrderRecord(o, itemRows.stream().map(this::mapOrderItem).toList());
+  }
+
+  private OrderRecord mapOrderRecord(Map<String, Object> o, List<OrderItemRecord> items) {
     OrderRecord rec = new OrderRecord();
     rec.id = String.valueOf(o.get("id"));
     rec.orderNumber = String.valueOf(o.get("order_number"));
     rec.customerId = String.valueOf(o.get("customer_id"));
     rec.deliveredDate = String.valueOf(o.get("delivered_date")).substring(0, 10);
     rec.totalAmount = toDouble(o.get("total_amount"));
-    rec.orderItems = itemRows.stream().map(this::mapOrderItem).toList();
+    rec.status = o.get("status") != null ? String.valueOf(o.get("status")) : "DELIVERED";
+    rec.trackingNumber = o.get("tracking_number") != null ? String.valueOf(o.get("tracking_number")) : ("DLV-" + rec.orderNumber);
+    rec.paymentMethod = o.get("payment_method") != null ? String.valueOf(o.get("payment_method")) : null;
+    rec.emiPlan = o.get("emi_plan") != null ? String.valueOf(o.get("emi_plan")) : null;
+    rec.deliveryAddress = o.get("delivery_address") != null ? String.valueOf(o.get("delivery_address")) : null;
+    rec.storeCreditApplied = o.get("store_credit_applied") != null ? toDouble(o.get("store_credit_applied")) : 0.0;
+    rec.netPayable = o.get("net_payable") != null ? toDouble(o.get("net_payable")) : rec.totalAmount;
+    rec.promoCode = o.get("promo_code") != null ? String.valueOf(o.get("promo_code")) : null;
+    rec.promoDiscount = o.get("promo_discount") != null ? toDouble(o.get("promo_discount")) : 0.0;
+    rec.orderItems = items;
     return rec;
+  }
+
+  @Transactional
+  public OrderRecord advanceOrderDelivery(String orderId, String customerId, boolean deliverImmediately) {
+    OrderRecord current = findOrderForCustomer(orderId, customerId);
+    if (current == null) return null;
+    String curStatus = current.status != null ? current.status : "DELIVERED";
+    String nextStatus;
+    if (deliverImmediately) {
+      nextStatus = "DELIVERED";
+    } else {
+      nextStatus = switch (curStatus) {
+        case "PLACED" -> "SHIPPED";
+        case "SHIPPED" -> "OUT_FOR_DELIVERY";
+        case "OUT_FOR_DELIVERY" -> "DELIVERED";
+        default -> curStatus;
+      };
+    }
+    String deliveredDate = "DELIVERED".equals(nextStatus) ? LocalDate.now().toString() : current.deliveredDate;
+    jdbc.update(
+        "UPDATE orders SET status = ?, delivered_date = ? WHERE id = ? AND customer_id = ?",
+        nextStatus, deliveredDate, orderId, customerId
+    );
+    return findOrderForCustomer(orderId, customerId);
+  }
+
+  public List<UserAddress> getUserAddresses(String userId) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT id, user_id, label, recipient_name, phone, address_line, city, state_name, pincode, is_default FROM user_addresses WHERE user_id = ? ORDER BY is_default DESC, created_at DESC",
+        userId
+    );
+    List<UserAddress> out = new ArrayList<>();
+    for (Map<String, Object> r : rows) {
+      out.add(new UserAddress(
+          String.valueOf(r.get("id")),
+          String.valueOf(r.get("user_id")),
+          String.valueOf(r.get("label")),
+          String.valueOf(r.get("recipient_name")),
+          String.valueOf(r.get("phone")),
+          String.valueOf(r.get("address_line")),
+          String.valueOf(r.get("city")),
+          String.valueOf(r.get("state_name")),
+          String.valueOf(r.get("pincode")),
+          toBool(r.get("is_default"))
+      ));
+    }
+    return out;
+  }
+
+  @Transactional
+  public UserAddress addUserAddress(
+      String userId, String label, String recipientName, String phone,
+      String addressLine, String city, String stateName, String pincode, boolean makeDefault
+  ) {
+    List<UserAddress> existing = getUserAddresses(userId);
+    boolean effectiveDefault = makeDefault || existing.isEmpty();
+    if (effectiveDefault) {
+      jdbc.update("UPDATE user_addresses SET is_default = 0 WHERE user_id = ?", userId);
+    }
+    String id = "addr-" + UUID.randomUUID().toString().substring(0, 8);
+    jdbc.update(
+        "INSERT INTO user_addresses (id, user_id, label, recipient_name, phone, address_line, city, state_name, pincode, is_default) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, userId, label, recipientName, phone, addressLine, city, stateName, pincode, effectiveDefault ? 1 : 0
+    );
+    return new UserAddress(id, userId, label, recipientName, phone, addressLine, city, stateName, pincode, effectiveDefault);
+  }
+
+  @Transactional
+  public List<UserAddress> setDefaultUserAddress(String userId, String addressId) {
+    jdbc.update("UPDATE user_addresses SET is_default = 0 WHERE user_id = ?", userId);
+    jdbc.update("UPDATE user_addresses SET is_default = 1 WHERE id = ? AND user_id = ?", addressId, userId);
+    return getUserAddresses(userId);
+  }
+
+  @Transactional
+  public List<UserAddress> deleteUserAddress(String userId, String addressId) {
+    jdbc.update("DELETE FROM user_addresses WHERE id = ? AND user_id = ?", addressId, userId);
+    List<UserAddress> remaining = getUserAddresses(userId);
+    if (!remaining.isEmpty() && remaining.stream().noneMatch(UserAddress::isDefault)) {
+      jdbc.update("UPDATE user_addresses SET is_default = 1 WHERE id = ?", remaining.getFirst().id());
+      remaining = getUserAddresses(userId);
+    }
+    return remaining;
   }
 
   public void incrementOrderItemReturned(String orderItemId, int deltaQty) {
@@ -1043,6 +1219,118 @@ public class MySqlRmaRepository {
     } catch (Exception ex) {
       return Timestamp.from(Instant.now());
     }
+  }
+
+  public List<UserNotification> getUserNotifications(String userId) {
+    List<Map<String, Object>> rows = jdbc.queryForList(
+        "SELECT id, user_id, title, message, category, target_tab, is_read, created_at FROM user_notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30",
+        userId
+    );
+    List<UserNotification> out = new ArrayList<>();
+    for (Map<String, Object> r : rows) {
+      out.add(new UserNotification(
+          String.valueOf(r.get("id")),
+          String.valueOf(r.get("user_id")),
+          String.valueOf(r.get("title")),
+          String.valueOf(r.get("message")),
+          String.valueOf(r.get("category")),
+          r.get("target_tab") != null ? String.valueOf(r.get("target_tab")) : null,
+          toBool(r.get("is_read")),
+          toIsoString(r.get("created_at"))
+      ));
+    }
+    return out;
+  }
+
+  public void createNotification(String userId, String title, String message, String category, String targetTab) {
+    if (userId == null || userId.isBlank()) return;
+    try {
+      String id = "notif-" + UUID.randomUUID().toString().substring(0, 8);
+      jdbc.update(
+          "INSERT INTO user_notifications (id, user_id, title, message, category, target_tab, is_read) VALUES (?, ?, ?, ?, ?, ?, 0)",
+          id, userId, title, message, category != null ? category : "INFO", targetTab
+      );
+    } catch (Exception ignored) {
+      // Non-fatal if user_notifications isn't available in unit test
+    }
+  }
+
+  public void notifyRole(UserRole role, String title, String message, String category, String targetTab) {
+    try {
+      List<Map<String, Object>> users = jdbc.queryForList(
+          "SELECT id FROM users WHERE role = ?",
+          role.name()
+      );
+      for (Map<String, Object> u : users) {
+        createNotification(String.valueOf(u.get("id")), title, message, category, targetTab);
+      }
+    } catch (Exception ignored) {
+      // Non-fatal
+    }
+  }
+
+  public List<UserNotification> markNotificationRead(String userId, String notifId) {
+    jdbc.update("UPDATE user_notifications SET is_read = 1 WHERE id = ? AND user_id = ?", notifId, userId);
+    return getUserNotifications(userId);
+  }
+
+  public List<UserNotification> markAllNotificationsRead(String userId) {
+    jdbc.update("UPDATE user_notifications SET is_read = 1 WHERE user_id = ?", userId);
+    return getUserNotifications(userId);
+  }
+
+  @Transactional
+  public ShopProduct adjustProductStock(String productId, int deltaSellable, int deltaRefurb) {
+    List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM products WHERE id = ? LIMIT 1 FOR UPDATE", productId);
+    if (rows.isEmpty()) return null;
+    Map<String, Object> prod = rows.getFirst();
+    int curSellable = toInt(prod.get("sellable_stock"));
+    int curRefurb = toInt(prod.get("refurb_stock"));
+    int nextSellable = Math.max(0, curSellable + deltaSellable);
+    int nextRefurb = Math.max(0, curRefurb + deltaRefurb);
+    int curVersion = toInt(prod.get("version"));
+
+    List<ProductVariant> variants = parseJson(prod.get("variants"), new TypeReference<>() {}, new ArrayList<>());
+    if (!variants.isEmpty() && deltaSellable != 0) {
+      ProductVariant first = variants.getFirst();
+      first.stock = Math.max(0, first.stock + deltaSellable);
+    }
+    String nextVariantsJson = variants.isEmpty() ? null : writeJson(variants);
+    jdbc.update(
+        "UPDATE products SET sellable_stock = ?, refurb_stock = ?, variants = ?, version = ? WHERE id = ?",
+        nextSellable, nextRefurb, nextVariantsJson, curVersion + 1, productId
+    );
+    return getShopProducts().stream().filter(p -> p.id.equals(productId)).findFirst().orElse(null);
+  }
+
+  @Transactional
+  public ShopProduct createAdminProduct(
+      String sku, String name, String brand, String category,
+      double price, double mrp, int stock, int returnWindowDays, boolean isReturnable,
+      String imageUrl, String description
+  ) {
+    String id = "prod-" + UUID.randomUUID().toString().substring(0, 8);
+    String cleanSku = sku.toUpperCase(Locale.ROOT).trim();
+    String finalImg = (imageUrl == null || imageUrl.isBlank()) ? "/images/prod_smartwatch.jpg" : imageUrl.trim();
+    List<ProductSpec> specs = List.of(
+        spec("Brand", brand),
+        spec("Warranty", "1 Year Manufacturer Warranty"),
+        spec("Return Window", isReturnable ? returnWindowDays + " Days AI Return" : "Final Sale")
+    );
+    List<ProductVariant> variants = List.of(
+        variant("var-" + UUID.randomUUID().toString().substring(0, 6), "Standard Edition", "Default", "#0F172A", price, mrp, stock, finalImg)
+    );
+    jdbc.update(
+        """
+        INSERT INTO products (
+          id, sku, name, brand, category, price, mrp, sellable_stock, refurb_stock, scrap_count,
+          return_window_days, is_returnable, reference_image_url, description, specs, variants, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, 1)
+        """,
+        id, cleanSku, name, brand, category, price, mrp, stock, returnWindowDays,
+        isReturnable ? 1 : 0, finalImg, description, writeJson(specs), writeJson(variants)
+    );
+    return getShopProducts().stream().filter(p -> p.id.equals(id)).findFirst().orElse(null);
   }
 
   private static String toIsoString(Object ts) {

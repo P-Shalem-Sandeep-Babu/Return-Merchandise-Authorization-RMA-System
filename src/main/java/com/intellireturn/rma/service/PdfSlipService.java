@@ -5,7 +5,10 @@ import com.google.zxing.EncodeHintType;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
+import com.intellireturn.rma.domain.RmaModels.OrderItemRecord;
+import com.intellireturn.rma.domain.RmaModels.OrderRecord;
 import com.intellireturn.rma.domain.RmaModels.RmaRecord;
+import com.intellireturn.rma.domain.RmaModels.UserRecord;
 import com.lowagie.text.Document;
 import com.lowagie.text.PageSize;
 import com.lowagie.text.pdf.BaseFont;
@@ -125,6 +128,210 @@ public class PdfSlipService {
       return out.toByteArray();
     } catch (Exception ex) {
       throw new IllegalStateException("Failed generating QR PDF packing slip: " + ex.getMessage(), ex);
+    }
+  }
+
+  public byte[] generateGstTaxInvoicePdf(OrderRecord order, UserRecord customer) {
+    try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+      Document document = new Document(PageSize.A4);
+      PdfWriter writer = PdfWriter.getInstance(document, out);
+      document.open();
+
+      PdfContentByte cb = writer.getDirectContent();
+      BaseFont regular = BaseFont.createFont(BaseFont.HELVETICA, BaseFont.WINANSI, BaseFont.NOT_EMBEDDED);
+      BaseFont bold = BaseFont.createFont(BaseFont.HELVETICA_BOLD, BaseFont.WINANSI, BaseFont.NOT_EMBEDDED);
+
+      // Header Banner
+      cb.saveState();
+      cb.setColorFill(new Color(15, 23, 41));
+      cb.rectangle(40, 760, 515, 56);
+      cb.fill();
+      cb.setColorFill(new Color(250, 204, 21));
+      cb.rectangle(40, 756, 515, 4);
+      cb.fill();
+      cb.restoreState();
+
+      cb.beginText();
+      cb.setFontAndSize(bold, 16);
+      cb.setColorFill(Color.WHITE);
+      cb.setTextMatrix(54, 788);
+      cb.showText("TAX INVOICE  |  IntelliReturn Retail Pvt. Ltd.");
+      cb.setFontAndSize(regular, 9.5f);
+      cb.setTextMatrix(54, 771);
+      cb.showText("Original for Recipient  ·  GSTIN: 29AABCI1234F1Z5  ·  Whitefield Logistics Park, Bengaluru 560066");
+      cb.endText();
+
+      // Order Verification QR Code
+      BitMatrix matrix = new QRCodeWriter().encode(
+          order.orderNumber,
+          BarcodeFormat.QR_CODE,
+          24,
+          24,
+          Map.of(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M, EncodeHintType.MARGIN, 1)
+      );
+      float targetSize = 76f;
+      float cellW = targetSize / matrix.getWidth();
+      float cellH = targetSize / matrix.getHeight();
+      float originX = 468f;
+      float originY = 666f;
+      cb.saveState();
+      cb.setColorFill(new Color(15, 23, 41));
+      for (int y = 0; y < matrix.getHeight(); y++) {
+        for (int x = 0; x < matrix.getWidth(); x++) {
+          if (matrix.get(x, y)) {
+            cb.rectangle(originX + x * cellW, originY + (matrix.getHeight() - 1 - y) * cellH, cellW, cellH);
+          }
+        }
+      }
+      cb.fill();
+      cb.restoreState();
+
+      // Invoice & Billing Metadata
+      cb.beginText();
+      cb.setColorFill(new Color(15, 23, 41));
+      cb.setFontAndSize(bold, 11);
+      cb.setTextMatrix(54, 732);
+      cb.showText("Invoice No: INV-" + order.orderNumber);
+      cb.setFontAndSize(regular, 9.5f);
+      cb.setTextMatrix(54, 716);
+      cb.showText("Order Number: " + order.orderNumber + "   |   Date: " + order.deliveredDate + "   |   Status: " + (order.status != null ? order.status : "DELIVERED"));
+      cb.setTextMatrix(54, 700);
+      cb.showText("Payment: " + (order.paymentMethod != null ? order.paymentMethod : "Online Payment")
+          + (order.emiPlan != null ? " (" + order.emiPlan + ")" : ""));
+      cb.setTextMatrix(54, 684);
+      String custName = customer != null && customer.fullName != null ? customer.fullName : "IntelliReturn Customer";
+      String custEmail = customer != null && customer.email != null ? customer.email : "";
+      cb.showText("Billed To: " + custName + (custEmail.isBlank() ? "" : " (" + custEmail + ")"));
+      cb.setTextMatrix(54, 668);
+      String addr = order.deliveryAddress != null && !order.deliveryAddress.isBlank()
+          ? order.deliveryAddress
+          : "Flat 208, Whitefield Main Rd, Bengaluru 560066";
+      cb.showText("Ship To: " + (addr.length() > 78 ? addr.substring(0, 78) + "..." : addr));
+      cb.endText();
+
+      // Table Header
+      float tableTop = 636f;
+      cb.saveState();
+      cb.setColorFill(new Color(241, 245, 249));
+      cb.rectangle(40, tableTop - 4, 515, 22);
+      cb.fill();
+      cb.restoreState();
+
+      cb.beginText();
+      cb.setColorFill(new Color(15, 23, 41));
+      cb.setFontAndSize(bold, 8.5f);
+      cb.setTextMatrix(48, tableTop + 3);
+      cb.showText("ITEM & SKU");
+      cb.setTextMatrix(275, tableTop + 3);
+      cb.showText("QTY");
+      cb.setTextMatrix(312, tableTop + 3);
+      cb.showText("TAXABLE");
+      cb.setTextMatrix(376, tableTop + 3);
+      cb.showText("CGST 9%");
+      cb.setTextMatrix(436, tableTop + 3);
+      cb.showText("SGST 9%");
+      cb.setTextMatrix(498, tableTop + 3);
+      cb.showText("TOTAL");
+      cb.endText();
+
+      float rowY = tableTop - 22f;
+      double totalTaxable = 0.0;
+      double totalGst = 0.0;
+      for (OrderItemRecord item : order.orderItems) {
+        double lineGross = item.unitPrice * item.quantityPurchased;
+        double taxable = RmaEngineService.round2(lineGross / 1.18);
+        double gst = RmaEngineService.round2(lineGross - taxable);
+        double halfGst = RmaEngineService.round2(gst / 2.0);
+        totalTaxable += taxable;
+        totalGst += gst;
+
+        String title = item.productName.length() > 36 ? item.productName.substring(0, 36) + "..." : item.productName;
+        cb.beginText();
+        cb.setColorFill(new Color(15, 23, 41));
+        cb.setFontAndSize(bold, 9);
+        cb.setTextMatrix(48, rowY);
+        cb.showText(title);
+        cb.setFontAndSize(regular, 8);
+        cb.setColorFill(new Color(100, 116, 139));
+        cb.setTextMatrix(48, rowY - 11);
+        cb.showText("SKU: " + item.sku + (item.variantName != null ? "  ·  " + item.variantName : ""));
+
+        cb.setColorFill(new Color(15, 23, 41));
+        cb.setFontAndSize(regular, 9);
+        cb.setTextMatrix(278, rowY - 3);
+        cb.showText(String.valueOf(item.quantityPurchased));
+        cb.setTextMatrix(312, rowY - 3);
+        cb.showText("Rs." + RmaEngineService.formatInr(taxable));
+        cb.setTextMatrix(376, rowY - 3);
+        cb.showText("Rs." + RmaEngineService.formatInr(halfGst));
+        cb.setTextMatrix(436, rowY - 3);
+        cb.showText("Rs." + RmaEngineService.formatInr(halfGst));
+        cb.setFontAndSize(bold, 9);
+        cb.setTextMatrix(494, rowY - 3);
+        cb.showText("Rs." + RmaEngineService.formatInr(lineGross));
+        cb.endText();
+
+        cb.saveState();
+        cb.setColorStroke(new Color(226, 232, 240));
+        cb.moveTo(40, rowY - 19);
+        cb.lineTo(555, rowY - 19);
+        cb.stroke();
+        cb.restoreState();
+
+        rowY -= 32f;
+        if (rowY < 160f) break;
+      }
+
+      // Totals Summary Box
+      float sumY = Math.max(150f, rowY - 12f);
+      cb.saveState();
+      cb.setColorFill(new Color(248, 250, 252));
+      cb.rectangle(310, sumY - 82, 245, 96);
+      cb.fill();
+      cb.restoreState();
+
+      cb.beginText();
+      cb.setColorFill(new Color(15, 23, 41));
+      cb.setFontAndSize(regular, 9);
+      cb.setTextMatrix(322, sumY);
+      cb.showText("Taxable Value + 18% GST:");
+      cb.setTextMatrix(472, sumY);
+      cb.showText("Rs." + RmaEngineService.formatInr(order.totalAmount));
+
+      double promoDisc = order.promoDiscount != null ? order.promoDiscount : 0.0;
+      cb.setTextMatrix(322, sumY - 16);
+      cb.showText("Promo Discount" + (order.promoCode != null ? " (" + order.promoCode + ")" : "") + ":");
+      cb.setTextMatrix(472, sumY - 16);
+      cb.showText("-Rs." + RmaEngineService.formatInr(promoDisc));
+
+      double walletUsed = order.storeCreditApplied != null ? order.storeCreditApplied : 0.0;
+      cb.setTextMatrix(322, sumY - 32);
+      cb.showText("Store Credit Wallet Used:");
+      cb.setTextMatrix(472, sumY - 32);
+      cb.showText("-Rs." + RmaEngineService.formatInr(walletUsed));
+
+      double netPay = order.netPayable != null ? order.netPayable : Math.max(0.0, order.totalAmount - promoDisc - walletUsed);
+      cb.setFontAndSize(bold, 11);
+      cb.setTextMatrix(322, sumY - 56);
+      cb.showText("NET PAYABLE (INR):");
+      cb.setTextMatrix(472, sumY - 56);
+      cb.showText("Rs." + RmaEngineService.formatInr(netPay));
+
+      cb.setFontAndSize(regular, 8.5f);
+      cb.setColorFill(new Color(100, 116, 139));
+      cb.setTextMatrix(54, sumY - 16);
+      cb.showText("Total Taxable: Rs." + RmaEngineService.formatInr(totalTaxable) + "  |  Total GST (18%): Rs." + RmaEngineService.formatInr(totalGst));
+      cb.setTextMatrix(54, sumY - 34);
+      cb.showText("Computer-generated GST Tax Invoice. No physical signature required.");
+      cb.setTextMatrix(54, sumY - 52);
+      cb.showText("Returns & AI RMA governed by IntelliReturn 15-30 Day Policy.");
+      cb.endText();
+
+      document.close();
+      writer.close();
+      return out.toByteArray();
+    } catch (Exception ex) {
+      throw new IllegalStateException("Failed generating GST Tax Invoice PDF: " + ex.getMessage(), ex);
     }
   }
 }

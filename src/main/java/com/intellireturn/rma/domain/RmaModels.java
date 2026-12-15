@@ -92,6 +92,8 @@ public final class RmaModels {
     public String customerId;
     public String deliveredDate;
     public double totalAmount;
+    public String status;
+    public String trackingNumber;
     public List<OrderItemRecord> orderItems = new ArrayList<>();
 
     // Enriched wallet & Amazon/Flipkart checkout fields
@@ -104,6 +106,30 @@ public final class RmaModels {
     public Double netPayable;
     public Double remainingStoreCredit;
   }
+
+  public record UserAddress(
+      String id,
+      String userId,
+      String label,
+      String recipientName,
+      String phone,
+      String addressLine,
+      String city,
+      String stateName,
+      String pincode,
+      boolean isDefault
+  ) {}
+
+  public record UserNotification(
+      String id,
+      String userId,
+      String title,
+      String message,
+      String category,
+      String targetTab,
+      boolean isRead,
+      String createdAt
+  ) {}
 
   public record ProductReview(
       String id,

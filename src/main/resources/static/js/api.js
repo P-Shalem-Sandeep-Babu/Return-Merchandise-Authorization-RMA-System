@@ -205,6 +205,20 @@
       }),
     getCustomerWallet: () => request('/api/customer/wallet'),
     getCustomerOrders: () => request('/api/customer/orders'),
+    advanceOrderDelivery: (orderId, deliverImmediately = false) =>
+      request(`/api/customer/orders/${encodeURIComponent(orderId)}/advance-delivery`, {
+        method: 'POST',
+        body: { deliverImmediately },
+      }),
+    downloadOrderInvoice: (orderId, orderNumber) =>
+      downloadPdfBlob(`/api/customer/orders/${encodeURIComponent(orderId)}/invoice`, `GST-Invoice-${orderNumber || orderId}.pdf`),
+    getCustomerAddresses: () => request('/api/customer/addresses'),
+    addCustomerAddress: (payload) =>
+      request('/api/customer/addresses', { method: 'POST', body: payload }),
+    setDefaultCustomerAddress: (addressId) =>
+      request(`/api/customer/addresses/${encodeURIComponent(addressId)}/default`, { method: 'PUT' }),
+    deleteCustomerAddress: (addressId) =>
+      request(`/api/customer/addresses/${encodeURIComponent(addressId)}`, { method: 'DELETE' }),
     getCustomerRmas: () => request('/api/customer/rma'),
     simulateCustomerRma: (payload) =>
       request('/api/customer/rma/simulate', { method: 'POST', body: payload }),
@@ -220,6 +234,18 @@
     // Portal B: Support Agent / Admin
     getAdminAnalytics: () => request('/api/admin/analytics'),
     getAdminWallets: () => request('/api/admin/wallets'),
+    getAdminCatalog: () => request('/api/admin/products'),
+    createAdminProduct: (payload) => request('/api/admin/products', { method: 'POST', body: payload }),
+    adjustAdminProductStock: (id, deltaSellable, deltaRefurb = 0) =>
+      request(`/api/admin/products/${encodeURIComponent(id)}/stock`, {
+        method: 'PUT',
+        body: { deltaSellable, deltaRefurb },
+      }),
+
+    // Notifications (All signed-in roles)
+    getNotifications: () => request('/api/notifications'),
+    markNotificationRead: (id) => request(`/api/notifications/${encodeURIComponent(id)}/read`, { method: 'PUT' }),
+    markAllNotificationsRead: () => request('/api/notifications/read-all', { method: 'PUT' }),
     getAdminQueue: (filter) =>
       request(`/api/admin/rma/queue${filter && filter !== 'ALL' ? `?filter=${encodeURIComponent(filter)}` : ''}`),
     getAdminRmaDetail: (rmaId) => request(`/api/admin/rma/${encodeURIComponent(rmaId)}`),

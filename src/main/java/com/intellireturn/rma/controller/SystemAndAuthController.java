@@ -2,15 +2,18 @@ package com.intellireturn.rma.controller;
 
 import com.intellireturn.rma.domain.RmaEnums.UserRole;
 import com.intellireturn.rma.domain.RmaExceptions.ApiException;
+import com.intellireturn.rma.domain.RmaModels.UserNotification;
 import com.intellireturn.rma.domain.RmaModels.UserRecord;
 import com.intellireturn.rma.repository.MySqlRmaRepository;
 import com.intellireturn.rma.security.JwtService;
+import com.intellireturn.rma.security.JwtService.JwtPrincipal;
 import com.intellireturn.rma.service.AiTriageService;
 import com.intellireturn.rma.service.PasswordHashService;
 import java.io.IOException;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -42,6 +45,32 @@ public class SystemAndAuthController {
         "backend", "mysql-spring-boot",
         "aiEngine", aiService.getAiEngineStatus()
     );
+  }
+
+  @GetMapping("/api/notifications")
+  public Map<String, Object> getNotifications(Authentication auth) {
+    JwtPrincipal principal = (JwtPrincipal) auth.getPrincipal();
+    List<UserNotification> list = repo.getUserNotifications(principal.sub());
+    long unread = list.stream().filter(n -> !n.isRead()).count();
+    return Map.of(
+        "unreadCount", unread,
+        "notifications", list
+    );
+  }
+
+  @PutMapping("/api/notifications/{id}/read")
+  public Map<String, Object> markNotificationRead(Authentication auth, @PathVariable String id) {
+    JwtPrincipal principal = (JwtPrincipal) auth.getPrincipal();
+    List<UserNotification> list = repo.markNotificationRead(principal.sub(), id);
+    long unread = list.stream().filter(n -> !n.isRead()).count();
+    return Map.of("unreadCount", unread, "notifications", list);
+  }
+
+  @PutMapping("/api/notifications/read-all")
+  public Map<String, Object> markAllNotificationsRead(Authentication auth) {
+    JwtPrincipal principal = (JwtPrincipal) auth.getPrincipal();
+    List<UserNotification> list = repo.markAllNotificationsRead(principal.sub());
+    return Map.of("unreadCount", 0, "notifications", list);
   }
 
   @GetMapping("/api/bootstrap")

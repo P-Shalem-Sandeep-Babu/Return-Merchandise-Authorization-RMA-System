@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -49,6 +50,46 @@ public class AdminAndWarehouseController {
         "customerCount", wallets.size(),
         "wallets", wallets
     );
+  }
+
+  @GetMapping("/api/admin/products")
+  public List<ShopProduct> getAdminCatalog() {
+    return repo.getShopProducts();
+  }
+
+  @PostMapping("/api/admin/products")
+  public ResponseEntity<ShopProduct> createAdminProduct(@RequestBody Map<String, Object> body) {
+    String sku = String.valueOf(body.getOrDefault("sku", "")).trim();
+    String name = String.valueOf(body.getOrDefault("name", "")).trim();
+    String brand = String.valueOf(body.getOrDefault("brand", "IntelliReturn")).trim();
+    String category = String.valueOf(body.getOrDefault("category", "Electronics")).trim();
+    double price = Double.parseDouble(String.valueOf(body.getOrDefault("price", 0)));
+    double mrp = Double.parseDouble(String.valueOf(body.getOrDefault("mrp", price)));
+    int stock = Math.max(0, Integer.parseInt(String.valueOf(body.getOrDefault("stock", 10))));
+    int returnWindowDays = Math.max(0, Integer.parseInt(String.valueOf(body.getOrDefault("returnWindowDays", 15))));
+    boolean isReturnable = body.get("isReturnable") == null || Boolean.TRUE.equals(body.get("isReturnable"));
+    String imageUrl = body.get("imageUrl") != null ? String.valueOf(body.get("imageUrl")).trim() : null;
+    String description = String.valueOf(body.getOrDefault("description", "")).trim();
+
+    if (sku.isBlank() || name.isBlank() || price <= 0) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request", "SKU, product name, and positive price are required.");
+    }
+    ShopProduct created = repo.createAdminProduct(
+        sku, name, brand, category, price, Math.max(price, mrp), stock, returnWindowDays, isReturnable, imageUrl,
+        description.isBlank() ? name + " — Enterprise verified product with AI return protection." : description
+    );
+    return ResponseEntity.status(HttpStatus.CREATED).body(created);
+  }
+
+  @PutMapping("/api/admin/products/{id}/stock")
+  public ShopProduct adjustAdminProductStock(@PathVariable String id, @RequestBody Map<String, Object> body) {
+    int deltaSellable = Integer.parseInt(String.valueOf(body.getOrDefault("deltaSellable", 0)));
+    int deltaRefurb = Integer.parseInt(String.valueOf(body.getOrDefault("deltaRefurb", 0)));
+    ShopProduct updated = repo.adjustProductStock(id, deltaSellable, deltaRefurb);
+    if (updated == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Product not found.");
+    }
+    return updated;
   }
 
   @GetMapping("/api/admin/rma/queue")
@@ -148,6 +189,15 @@ public class AdminAndWarehouseController {
     }
 
     repo.updateRmaAndAppendLogs(rma, List.of(log));
+    repo.createNotification(
+        rma.customerId,
+        decision == RmaStatus.APPROVED ? "RMA Approved · " + rma.rmaCode : "RMA Rejected · " + rma.rmaCode,
+        decision == RmaStatus.APPROVED
+            ? "Support approved your return for " + rma.productName + ". Download your QR packing slip."
+            : "Support rejected your return for " + rma.productName + ". Check audit remarks for details.",
+        decision == RmaStatus.APPROVED ? "SUCCESS" : "WARN",
+        "returns"
+    );
     rma.fraudSignals = engine.buildExplainableFraudSignals(rma);
     return rma;
   }
@@ -344,6 +394,18 @@ public class AdminAndWarehouseController {
     }
 
     repo.updateRmaAndAppendLogs(rma, List.of(log1, log2));
+    repo.createNotification(
+        rma.customerId,
+        "Return Resolved · " + rma.rmaCode,
+        "Warehouse inspection completed (" + grade + "). "
+            + (rma.resolutionType == ResolutionType.STORE_CREDIT
+                ? "₹" + RmaEngineService.formatInr(rma.refundAmount) + " credited to your Store Credit Wallet."
+                : rma.resolutionType == ResolutionType.REPLACEMENT
+                    ? "Replacement unit dispatched."
+                    : "Refund of ₹" + RmaEngineService.formatInr(rma.refundAmount) + " settled."),
+        "SUCCESS",
+        rma.resolutionType == ResolutionType.STORE_CREDIT ? "wallet" : "returns"
+    );
     rma.fraudSignals = engine.buildExplainableFraudSignals(rma);
 
     return Map.of(

@@ -220,6 +220,13 @@ public class ShopAndCustomerController {
     created.netPayable = netPayable;
     created.remainingStoreCredit = remainingStoreCredit;
     enrichOrderEligibility(created);
+    repo.createNotification(
+        customer.sub(),
+        "Order Confirmed · " + created.orderNumber,
+        "Order placed via " + paymentMethod + " (₹" + RmaEngineService.formatInr(netPayable) + "). Track delivery in My Orders.",
+        "SUCCESS",
+        "orders"
+    );
     return ResponseEntity.status(HttpStatus.CREATED).body(created);
   }
 
@@ -229,6 +236,94 @@ public class ShopAndCustomerController {
     List<OrderRecord> orders = repo.getOrdersByCustomerId(customer.sub());
     orders.forEach(this::enrichOrderEligibility);
     return orders;
+  }
+
+  @PostMapping("/api/customer/orders/{id}/advance-delivery")
+  public OrderRecord advanceOrderDelivery(
+      Authentication auth,
+      @PathVariable String id,
+      @RequestBody(required = false) Map<String, Object> body
+  ) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    boolean deliverImmediately = body != null && Boolean.TRUE.equals(body.get("deliverImmediately"));
+    OrderRecord updated = repo.advanceOrderDelivery(id, customer.sub(), deliverImmediately);
+    if (updated == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order not found for your account.");
+    }
+    enrichOrderEligibility(updated);
+    if ("DELIVERED".equals(updated.status)) {
+      repo.createNotification(
+          customer.sub(),
+          "Order Delivered · " + updated.orderNumber,
+          "Your order has been delivered! 15-30 day AI return & exchange protection is now active.",
+          "SUCCESS",
+          "orders"
+      );
+    }
+    return updated;
+  }
+
+  @GetMapping(value = "/api/customer/orders/{id}/invoice", produces = MediaType.APPLICATION_PDF_VALUE)
+  public ResponseEntity<byte[]> downloadOrderGstInvoice(Authentication auth, @PathVariable String id) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    OrderRecord order = repo.findOrderForCustomer(id, customer.sub());
+    if (order == null) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order not found for your account.");
+    }
+    UserRecord user = repo.findUserById(customer.sub());
+    byte[] pdf = pdfService.generateGstTaxInvoicePdf(order, user);
+    HttpHeaders headers = new HttpHeaders();
+    headers.setContentType(MediaType.APPLICATION_PDF);
+    headers.setContentDisposition(ContentDisposition.attachment().filename("GST-Invoice-" + order.orderNumber + ".pdf").build());
+    return new ResponseEntity<>(pdf, headers, HttpStatus.OK);
+  }
+
+  @GetMapping("/api/customer/addresses")
+  public List<UserAddress> getCustomerAddresses(Authentication auth) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    return repo.getUserAddresses(customer.sub());
+  }
+
+  @PostMapping("/api/customer/addresses")
+  public ResponseEntity<UserAddress> addCustomerAddress(Authentication auth, @RequestBody Map<String, Object> body) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    String label = String.valueOf(body.getOrDefault("label", "Home")).trim();
+    String recipientName = String.valueOf(body.getOrDefault("recipientName", customer.fullName())).trim();
+    String phone = String.valueOf(body.getOrDefault("phone", "+91 98450 00000")).trim();
+    String addressLine = String.valueOf(body.getOrDefault("addressLine", "")).trim();
+    String city = String.valueOf(body.getOrDefault("city", "")).trim();
+    String stateName = String.valueOf(body.getOrDefault("stateName", "")).trim();
+    String pincode = String.valueOf(body.getOrDefault("pincode", "")).trim();
+    boolean isDefault = Boolean.TRUE.equals(body.get("isDefault"));
+
+    if (addressLine.isBlank() || city.isBlank() || !pincode.matches("^\\d{6}$")) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request",
+          "Address line, city, and a valid 6-digit pincode are required.");
+    }
+    UserAddress created = repo.addUserAddress(
+        customer.sub(),
+        label.isBlank() ? "Home" : label,
+        recipientName.isBlank() ? customer.fullName() : recipientName,
+        phone.isBlank() ? "+91 98450 00000" : phone,
+        addressLine,
+        city,
+        stateName.isBlank() ? "Karnataka" : stateName,
+        pincode,
+        isDefault
+    );
+    return ResponseEntity.status(HttpStatus.CREATED).body(created);
+  }
+
+  @PutMapping("/api/customer/addresses/{id}/default")
+  public List<UserAddress> setDefaultAddress(Authentication auth, @PathVariable String id) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    return repo.setDefaultUserAddress(customer.sub(), id);
+  }
+
+  @DeleteMapping("/api/customer/addresses/{id}")
+  public List<UserAddress> deleteAddress(Authentication auth, @PathVariable String id) {
+    JwtPrincipal customer = (JwtPrincipal) auth.getPrincipal();
+    return repo.deleteUserAddress(customer.sub(), id);
   }
 
   @GetMapping("/api/customer/rma")
@@ -259,7 +354,12 @@ public class ShopAndCustomerController {
         .findFirst()
         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order item not found."));
 
-    EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
+    boolean isDelivered = isOrderDelivered(order);
+    EligibilityResult elig = isDelivered
+        ? engine.evaluateItemEligibility(item, order.deliveredDate)
+        : new EligibilityResult(false, "Awaiting Delivery",
+            "Return unlocks once order is DELIVERED (current: " + order.status + ").",
+            Math.max(0, item.quantityPurchased - item.quantityReturned), 0);
     FinancialBreakdown financials = engine.calculateFinancials(item.unitPrice, quantity, reasonCode, null, preferredRes);
     int[] stats = repo.getCustomerReturnStats(customer.sub());
     boolean velocityEscalation = stats[0] > 3 || stats[1] > 70;
@@ -307,6 +407,10 @@ public class ShopAndCustomerController {
         .findFirst()
         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order item not found."));
 
+    if (!isOrderDelivered(order)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Order Not Delivered Yet",
+          "Returns can only be initiated after delivery (current order status: " + order.status + ").");
+    }
     EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
     if (!elig.eligible()) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "Policy Eligibility Rejected", elig.reason());
@@ -413,6 +517,31 @@ public class ShopAndCustomerController {
     repo.incrementOrderItemReturned(item.id, quantity);
     repo.createRma(rma);
     repo.updateUserFraudRiskScore(customer.sub(), Math.round((stats[1] + triage.fraudRiskScore()) / 2.0f));
+
+    if (nextStatus == RmaStatus.AI_AUTO_APPROVED) {
+      repo.createNotification(
+          customer.sub(),
+          "AI Auto-Approved · " + rma.rmaCode,
+          "Gemini 2.5 Flash approved your return for " + rma.productName + ". Download your QR packing slip.",
+          "SUCCESS",
+          "returns"
+      );
+    } else {
+      repo.createNotification(
+          customer.sub(),
+          "Return Under Review · " + rma.rmaCode,
+          "Your claim for " + rma.productName + " was routed to Support Operations for verification.",
+          "INFO",
+          "returns"
+      );
+      repo.notifyRole(
+          UserRole.SUPPORT_AGENT,
+          "New Claim Pending Review · " + rma.rmaCode,
+          customer.fullName() + " submitted " + rma.productName + " (Fraud Risk " + rma.fraudRiskScore + "/100).",
+          rma.fraudRiskScore >= 70 ? "WARN" : "INFO",
+          "queue"
+      );
+    }
 
     return ResponseEntity.status(HttpStatus.CREATED).body(rma);
   }
@@ -522,14 +651,28 @@ public class ShopAndCustomerController {
     return rma;
   }
 
+  private boolean isOrderDelivered(OrderRecord order) {
+    String st = order.status != null ? order.status : "DELIVERED";
+    return "DELIVERED".equals(st) || "PARTIALLY_RETURNED".equals(st) || "RETURNED".equals(st);
+  }
+
   private void enrichOrderEligibility(OrderRecord order) {
+    boolean delivered = isOrderDelivered(order);
     for (OrderItemRecord item : order.orderItems) {
-      EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
-      item.eligibilityStatus = elig.badgeLabel();
-      item.eligibilityReason = elig.reason();
-      item.eligible = elig.eligible();
-      item.remainingQuantity = elig.remainingQuantity();
-      item.daysSinceDelivery = elig.daysSinceDelivery();
+      if (!delivered) {
+        item.eligibilityStatus = "Awaiting Delivery";
+        item.eligibilityReason = "Return unlocks once order is DELIVERED (current: " + order.status + ").";
+        item.eligible = false;
+        item.remainingQuantity = Math.max(0, item.quantityPurchased - item.quantityReturned);
+        item.daysSinceDelivery = 0;
+      } else {
+        EligibilityResult elig = engine.evaluateItemEligibility(item, order.deliveredDate);
+        item.eligibilityStatus = elig.badgeLabel();
+        item.eligibilityReason = elig.reason();
+        item.eligible = elig.eligible();
+        item.remainingQuantity = elig.remainingQuantity();
+        item.daysSinceDelivery = elig.daysSinceDelivery();
+      }
     }
   }
 

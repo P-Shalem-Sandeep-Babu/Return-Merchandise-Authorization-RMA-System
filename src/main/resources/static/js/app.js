@@ -38,12 +38,19 @@
     pendingOrderItems: null,
     customerOrders: [],
     customerRmas: [],
-    customerTab: 'shop', // 'shop' | 'all' | 'orders' | 'returns' | 'wallet'
+    customerAddresses: [],
+    guestDeliverLoc: (() => { try { return localStorage.getItem('ir_deliver_loc') || 'Bengaluru 560066'; } catch { return 'Bengaluru 560066'; } })(),
+    customerTab: 'shop', // 'shop' | 'all' | 'orders' | 'returns' | 'wallet' | 'addresses'
     selectedPhotoFile: null,
     // Admin
     adminAnalytics: null,
     adminWallets: null,
+    adminCatalog: [],
     adminQueue: [],
+    // Notifications
+    notifications: [],
+    unreadNotifications: 0,
+    notifDropdownOpen: false,
     adminFilter: 'ALL',
     adminSearch: '',
     adminSortKey: 'created',
@@ -491,13 +498,16 @@
             <span class="store-brand-text">IntelliReturn<span class="store-brand-tld">.in</span></span>
           </a>
 
-          <div class="store-deliver">
+          <button type="button" class="store-deliver" id="store-deliver-btn" title="Manage delivery address">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
             <div>
               <span class="store-deliver-top">Deliver to</span>
-              <strong class="store-deliver-loc">Bengaluru 560066</strong>
+              <strong class="store-deliver-loc">${esc((() => {
+                const def = (state.customerAddresses || []).find((a) => a.isDefault) || (state.customerAddresses || [])[0];
+                return def ? `${def.city} ${def.pincode}` : state.guestDeliverLoc;
+              })())}</strong>
             </div>
-          </div>
+          </button>
 
           <div class="store-search-box" id="store-search-wrap">
             <select id="store-nav-cat-select" class="store-search-select" aria-label="Search category">
@@ -540,6 +550,7 @@
                 <strong class="store-nav-strong">Returns (${state.customerRmas.length})</strong>
               </button>
               <button type="button" class="wallet-pill mono ${state.customerTab === 'wallet' ? 'is-active' : ''}" id="store-btn-wallet" title="View Store Credit Wallet & History">Wallet ${formatWholeMoney(state.walletBalance || 0)}</button>
+              ${renderNotifBellHtml(true)}
             `
                 : `
               <button type="button" class="store-nav-link" id="store-btn-signin">
@@ -579,15 +590,32 @@
               ? `
             <span class="store-sub-sep" aria-hidden="true"></span>
             <button type="button" class="store-sub-item ${state.customerTab === 'all' ? 'active' : ''}" data-nav-tab="all">My Overview</button>
-            <button type="button" class="store-sub-item ${state.customerTab === 'orders' ? 'active' : ''}" data-nav-tab="orders">Delivered Orders</button>
+            <button type="button" class="store-sub-item ${state.customerTab === 'orders' ? 'active' : ''}" data-nav-tab="orders">My Orders</button>
             <button type="button" class="store-sub-item ${state.customerTab === 'returns' ? 'active' : ''}" data-nav-tab="returns">Returns &amp; Exchanges</button>
             <button type="button" class="store-sub-item ${state.customerTab === 'wallet' ? 'active' : ''}" data-nav-tab="wallet">Wallet (${formatWholeMoney(state.walletBalance || 0)})</button>
+            <button type="button" class="store-sub-item ${state.customerTab === 'addresses' ? 'active' : ''}" data-nav-tab="addresses">Address Book</button>
           `
               : ''
           }
         </div>
       </div>
     `;
+
+    document.getElementById('store-deliver-btn')?.addEventListener('click', () => {
+      if (isCustomer) {
+        state.customerTab = 'addresses';
+        updateShellChrome();
+        renderCustomerPortal();
+      } else {
+        const nextPin = window.prompt('Enter your 6-digit delivery pincode (or City + Pincode):', state.guestDeliverLoc);
+        if (nextPin && nextPin.trim()) {
+          state.guestDeliverLoc = nextPin.trim();
+          try { localStorage.setItem('ir_deliver_loc', state.guestDeliverLoc); } catch {}
+          renderStoreNavbar();
+          showToast(`Delivery location updated to ${state.guestDeliverLoc}`, 'success');
+        }
+      }
+    });
 
     document.getElementById('store-brand-home')?.addEventListener('click', (e) => {
       e.preventDefault();
@@ -811,9 +839,16 @@
         <button type="button" class="nav-item ${state.customerTab === 'orders' ? 'active' : ''}" data-cust-tab="orders">
           <span class="nav-item-left">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
-            <span>Delivered Orders</span>
+            <span>My Orders</span>
           </span>
           <span class="nav-count">${state.customerOrders.length}</span>
+        </button>
+        <button type="button" class="nav-item ${state.customerTab === 'addresses' ? 'active' : ''}" data-cust-tab="addresses">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+            <span>Address Book</span>
+          </span>
+          <span class="nav-count">${(state.customerAddresses || []).length}</span>
         </button>
         <button type="button" class="nav-item ${state.customerTab === 'returns' ? 'active' : ''}" data-cust-tab="returns">
           <span class="nav-item-left">
@@ -874,8 +909,16 @@
           </span>
           <span class="nav-count">${state.adminWallets ? state.adminWallets.customerCount : ''}</span>
         </button>
+        <button type="button" class="nav-item ${state.adminFilter === 'CATALOG' ? 'active' : ''}" data-side-filter="CATALOG">
+          <span class="nav-item-left">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            <span>Catalog &amp; Inventory</span>
+          </span>
+          <span class="nav-count">${(state.adminCatalog || []).length || ''}</span>
+        </button>
       `;
       topRightEl.innerHTML = `
+        ${renderNotifBellHtml(false)}
         <button type="button" class="topbar-cmdk-btn" id="btn-open-cmdk" aria-label="Open quick search">
           <span>Search / Jump</span>
           <kbd class="kbd-hint">⌘K</kbd>
@@ -894,6 +937,7 @@
         </button>
       `;
       topRightEl.innerHTML = `
+        ${renderNotifBellHtml(false)}
         <button type="button" class="topbar-cmdk-btn" id="btn-open-cmdk" aria-label="Open quick search">
           <span>Search / Jump</span>
           <kbd class="kbd-hint">⌘K</kbd>
@@ -902,6 +946,7 @@
       `;
     }
 
+    bindNotifBell(document);
     const cmdkBtn = document.getElementById('btn-open-cmdk');
     if (cmdkBtn) cmdkBtn.addEventListener('click', openCmdk);
   }
@@ -959,17 +1004,106 @@
   // PORTAL A: CUSTOMER PORTAL
   // ============================================================================
 
+  function renderNotifBellHtml(isDark) {
+    const unread = Number(state.unreadNotifications || 0);
+    const items = state.notifications || [];
+    return `
+      <div class="notif-wrap ${isDark ? 'is-dark' : ''}">
+        <button type="button" class="notif-bell-btn" id="btn-notif-bell" aria-label="Notifications" title="Notifications">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          ${unread > 0 ? `<span class="notif-badge">${unread > 9 ? '9+' : unread}</span>` : ''}
+        </button>
+        <div class="notif-dropdown" id="notif-dropdown" ${state.notifDropdownOpen ? '' : 'hidden'}>
+          <div class="notif-drop-head">
+            <strong>Notifications ${unread > 0 ? `(${unread} new)` : ''}</strong>
+            ${unread > 0 ? `<button type="button" class="notif-mark-all" id="btn-notif-read-all">Mark all read</button>` : ''}
+          </div>
+          <div class="notif-drop-list">
+            ${
+              items.length === 0
+                ? `<div class="notif-empty">No notifications yet.</div>`
+                : items
+                    .slice(0, 12)
+                    .map(
+                      (n) => `
+                  <button type="button" class="notif-item ${n.isRead ? 'is-read' : 'is-unread'}" data-notif-id="${esc(n.id)}" data-notif-tab="${esc(n.targetTab || '')}">
+                    <div class="notif-item-top">
+                      <span class="notif-dot ${n.category === 'SUCCESS' ? 'tone-ok' : n.category === 'WARN' ? 'tone-warn' : 'tone-info'}"></span>
+                      <strong>${esc(n.title)}</strong>
+                    </div>
+                    <p>${esc(n.message)}</p>
+                  </button>
+                `
+                    )
+                    .join('')
+            }
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindNotifBell(scopeEl) {
+    const bell = scopeEl.getElementById ? scopeEl.getElementById('btn-notif-bell') : document.getElementById('btn-notif-bell');
+    const dd = scopeEl.getElementById ? scopeEl.getElementById('notif-dropdown') : document.getElementById('notif-dropdown');
+    if (!bell || !dd) return;
+    bell.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.notifDropdownOpen = !state.notifDropdownOpen;
+      dd.hidden = !state.notifDropdownOpen;
+    });
+    document.getElementById('btn-notif-read-all')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        const res = await Api.markAllNotificationsRead();
+        state.notifications = res.notifications || [];
+        state.unreadNotifications = res.unreadCount || 0;
+        updateShellChrome();
+      } catch {
+        // handled
+      }
+    });
+    dd.querySelectorAll('[data-notif-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nid = btn.dataset.notifId;
+        const tab = btn.dataset.notifTab;
+        state.notifDropdownOpen = false;
+        try {
+          const res = await Api.markNotificationRead(nid);
+          state.notifications = res.notifications || [];
+          state.unreadNotifications = res.unreadCount || 0;
+        } catch {
+          // ignore
+        }
+        if (state.user?.role === 'CUSTOMER' && tab) {
+          state.customerTab = tab;
+          updateShellChrome();
+          renderCustomerPortal();
+        } else if ((state.user?.role === 'SUPPORT_AGENT' || state.user?.role === 'ADMIN') && tab === 'queue') {
+          await applyAdminFilter('PENDING_REVIEW');
+        } else {
+          updateShellChrome();
+        }
+      });
+    });
+  }
+
   async function loadCustomerPortal() {
     try {
-      const [products, orders, rmas, walletRes] = await Promise.all([
+      const [products, orders, rmas, walletRes, addresses, notifRes] = await Promise.all([
         Api.getShopProducts(),
         Api.getCustomerOrders(),
         Api.getCustomerRmas(),
         Api.getCustomerWallet().catch(() => ({ storeCreditBalance: state.user?.storeCreditBalance ?? 0 })),
+        Api.getCustomerAddresses().catch(() => []),
+        Api.getNotifications().catch(() => ({ unreadCount: 0, notifications: [] })),
       ]);
       state.shopProducts = Array.isArray(products) ? products : [];
       state.customerOrders = Array.isArray(orders) ? orders : [];
       state.customerRmas = Array.isArray(rmas) ? rmas : [];
+      state.customerAddresses = Array.isArray(addresses) ? addresses : [];
+      state.notifications = Array.isArray(notifRes?.notifications) ? notifRes.notifications : [];
+      state.unreadNotifications = Number(notifRes?.unreadCount || 0);
       state.walletBalance = Number(walletRes?.storeCreditBalance ?? 0);
       state.walletTransactions = Array.isArray(walletRes?.transactions) ? walletRes.transactions : [];
       if (state.user) state.user.storeCreditBalance = state.walletBalance;
@@ -1055,11 +1189,16 @@
 
     if (resolvedItems.length === 0) return;
 
-    const savedAddresses = [
-      { id: 'home', label: 'Home', text: `${state.user?.fullName || 'Customer'}, Flat 208, Whitefield Main Rd, Bengaluru 560066 · +91 98450 11223` },
-      { id: 'office', label: 'Office', text: `${state.user?.fullName || 'Customer'}, Prestige Tech Park, Tower B, Outer Ring Rd, Bengaluru 560103` },
-    ];
-    let selectedAddrId = 'home';
+    const savedAddresses = (state.customerAddresses && state.customerAddresses.length > 0)
+      ? state.customerAddresses.map((a) => ({
+          id: a.id,
+          label: a.isDefault ? `${a.label} · Default` : a.label,
+          text: `${a.recipientName}, ${a.addressLine}, ${a.city}, ${a.stateName} ${a.pincode} · ${a.phone}`,
+        }))
+      : [
+          { id: 'home', label: 'Home', text: `${state.user?.fullName || 'Customer'}, Flat 208, Whitefield Main Rd, Bengaluru 560066 · +91 98450 11223` },
+        ];
+    let selectedAddrId = savedAddresses[0].id;
     let customAddress = '';
     let paymentMethod = 'EMI';
     let selectedBank = 'HDFC Bank';
@@ -2619,6 +2758,182 @@
     });
   }
 
+  function buildOrderDeliveryStepper(status) {
+    const st = status || 'DELIVERED';
+    const stages = [
+      { key: 'PLACED', label: 'Order Placed' },
+      { key: 'SHIPPED', label: 'Shipped' },
+      { key: 'OUT_FOR_DELIVERY', label: 'Out for Delivery' },
+      { key: 'DELIVERED', label: 'Delivered' },
+    ];
+    let activeIdx = 3;
+    if (st === 'PLACED') activeIdx = 0;
+    else if (st === 'SHIPPED') activeIdx = 1;
+    else if (st === 'OUT_FOR_DELIVERY') activeIdx = 2;
+
+    return `
+      <div class="order-stepper" aria-label="Order delivery progress">
+        ${stages
+          .map((s, idx) => {
+            const cls = idx < activeIdx ? 'done' : idx === activeIdx ? (activeIdx === 3 ? 'done' : 'active') : '';
+            return `
+              <div class="order-step ${cls}">
+                <span class="order-step-dot"></span>
+                <span class="order-step-label">${esc(s.label)}</span>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function renderCustomerAddressesView(root) {
+    const addresses = state.customerAddresses || [];
+    root.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Saved Address Book</h1>
+          <p class="section-caption" style="margin-top:4px;">Manage your delivery addresses. Your default address automatically appears in the top navbar and checkout.</p>
+        </div>
+        <div class="page-meta-inline">
+          <span class="tabular">${addresses.length} saved address${addresses.length === 1 ? '' : 'es'}</span>
+        </div>
+      </div>
+
+      <div class="addr-grid-layout">
+        <section class="addr-list-panel">
+          ${
+            addresses.length === 0
+              ? `<div class="empty-state"><h3>No saved addresses</h3><p>Add a delivery address using the form to speed up checkout.</p></div>`
+              : `<div class="addr-cards-grid">
+                  ${addresses
+                    .map(
+                      (a) => `
+                    <article class="addr-card ${a.isDefault ? 'is-default' : ''}">
+                      <div class="addr-card-head">
+                        <span class="badge ${a.isDefault ? 'badge-success' : 'badge-muted'}">${esc(a.label)}${a.isDefault ? ' · Default' : ''}</span>
+                        <div class="addr-card-actions">
+                          ${
+                            a.isDefault
+                              ? ''
+                              : `<button type="button" class="btn btn-secondary btn-sm" data-addr-default="${esc(a.id)}">Set Default</button>`
+                          }
+                          <button type="button" class="btn btn-secondary btn-sm" data-addr-delete="${esc(a.id)}">Remove</button>
+                        </div>
+                      </div>
+                      <h3 class="addr-recipient">${esc(a.recipientName)}</h3>
+                      <p class="addr-lines">${esc(a.addressLine)}</p>
+                      <p class="addr-lines">${esc(a.city)}, ${esc(a.stateName)} — <strong class="mono">${esc(a.pincode)}</strong></p>
+                      <p class="addr-phone">Phone: ${esc(a.phone)}</p>
+                    </article>
+                  `
+                    )
+                    .join('')}
+                </div>`
+          }
+        </section>
+
+        <section class="addr-form-panel">
+          <h2 class="section-heading" style="margin-bottom:12px;">Add New Address</h2>
+          <form id="addr-add-form" class="addr-form">
+            <div class="addr-form-row">
+              <label>Address Label
+                <select id="addr-label" class="checkout-input">
+                  <option value="Home">Home</option>
+                  <option value="Office">Office</option>
+                  <option value="Parents">Parents</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+              <label>Recipient Name
+                <input type="text" id="addr-recipient" class="checkout-input" value="${esc(state.user?.fullName || '')}" required />
+              </label>
+            </div>
+            <div class="addr-form-row">
+              <label>Mobile Number
+                <input type="text" id="addr-phone" class="checkout-input" value="+91 98450 11223" required />
+              </label>
+              <label>6-Digit Pincode
+                <input type="text" id="addr-pincode" class="checkout-input" maxlength="6" placeholder="560066" required />
+              </label>
+            </div>
+            <label>House / Flat / Street Address
+              <input type="text" id="addr-line" class="checkout-input" placeholder="Flat 208, Whitefield Main Rd..." required />
+            </label>
+            <div class="addr-form-row">
+              <label>City
+                <input type="text" id="addr-city" class="checkout-input" placeholder="Bengaluru" required />
+              </label>
+              <label>State
+                <input type="text" id="addr-state" class="checkout-input" value="Karnataka" required />
+              </label>
+            </div>
+            <label class="addr-default-chk">
+              <input type="checkbox" id="addr-make-default" checked />
+              <span>Set as my default delivery address</span>
+            </label>
+            <button type="submit" class="btn btn-primary" id="addr-save-btn">Save Address</button>
+          </form>
+        </section>
+      </div>
+    `;
+
+    root.querySelectorAll('[data-addr-default]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          state.customerAddresses = await Api.setDefaultCustomerAddress(btn.dataset.addrDefault);
+          showToast('Default delivery address updated!', 'success');
+          updateShellChrome();
+          renderCustomerAddressesView(root);
+        } catch {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-addr-delete]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          state.customerAddresses = await Api.deleteCustomerAddress(btn.dataset.addrDelete);
+          showToast('Address removed.', 'info');
+          updateShellChrome();
+          renderCustomerAddressesView(root);
+        } catch {
+          btn.disabled = false;
+        }
+      });
+    });
+
+    document.getElementById('addr-add-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const saveBtn = document.getElementById('addr-save-btn');
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving...';
+      try {
+        await Api.addCustomerAddress({
+          label: document.getElementById('addr-label').value,
+          recipientName: document.getElementById('addr-recipient').value.trim(),
+          phone: document.getElementById('addr-phone').value.trim(),
+          pincode: document.getElementById('addr-pincode').value.trim(),
+          addressLine: document.getElementById('addr-line').value.trim(),
+          city: document.getElementById('addr-city').value.trim(),
+          stateName: document.getElementById('addr-state').value.trim(),
+          isDefault: document.getElementById('addr-make-default').checked,
+        });
+        state.customerAddresses = await Api.getCustomerAddresses();
+        showToast('New address saved to Address Book!', 'success');
+        updateShellChrome();
+        renderCustomerAddressesView(root);
+      } catch {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save Address';
+      }
+    });
+  }
+
   function renderCustomerPortal() {
     const root = document.getElementById('portal-root');
     if (state.customerTab === 'shop') {
@@ -2629,6 +2944,10 @@
       renderCustomerWalletView(root);
       return;
     }
+    if (state.customerTab === 'addresses') {
+      renderCustomerAddressesView(root);
+      return;
+    }
     const showOrders = state.customerTab === 'all' || state.customerTab === 'orders';
     const showReturns = state.customerTab === 'all' || state.customerTab === 'returns';
 
@@ -2636,8 +2955,11 @@
       state.customerOrders.length === 0
         ? `<div class="empty-state"><h3>No delivered orders</h3><p>Delivered orders eligible for return will appear here.</p></div>`
         : state.customerOrders
-            .map(
-              (order) => `
+            .map((order) => {
+              const ordStatus = order.status || 'DELIVERED';
+              const isDelivered = ordStatus === 'DELIVERED' || ordStatus === 'PARTIALLY_RETURNED' || ordStatus === 'RETURNED';
+              const statusTone = isDelivered ? 'badge-success' : 'badge-warn';
+              return `
           <article class="order-group">
             <div class="order-group-head">
               <div class="order-head-left">
@@ -2645,17 +2967,31 @@
                   <span class="order-id">${esc(order.orderNumber)}</span>
                   ${renderCopyBtn(order.orderNumber, 'Order ID')}
                 </span>
+                <span class="badge ${statusTone}">${esc(humanStatus(ordStatus))}</span>
                 <span>·</span>
-                <span>Delivered ${formatDateOnly(order.deliveredDate)}</span>
+                <span>${isDelivered ? 'Delivered' : 'Expected'} ${formatDateOnly(order.deliveredDate)}</span>
                 <span>·</span>
                 <span class="mono">${formatMoney(order.totalAmount)}</span>
                 ${order.paymentMethod ? `<span>·</span><span class="badge badge-muted">${esc(order.paymentMethod)}</span>` : ''}
                 ${order.emiPlan ? `<span class="badge badge-success">${esc(order.emiPlan)}</span>` : ''}
                 ${order.storeCreditApplied > 0 ? `<span class="badge badge-success">Wallet −${formatWholeMoney(order.storeCreditApplied)}</span>` : ''}
               </div>
-              <span>${order.orderItems.length} item${order.orderItems.length === 1 ? '' : 's'}</span>
+              <div class="order-head-actions">
+                ${
+                  !isDelivered
+                    ? `
+                  <button type="button" class="btn btn-secondary btn-sm" data-advance-order="${esc(order.id)}">Advance Tracking</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-deliver-now="${esc(order.id)}">Simulate Delivery</button>
+                `
+                    : ''
+                }
+                <button type="button" class="btn btn-secondary btn-sm" data-download-invoice="${esc(order.id)}" data-order-num="${esc(order.orderNumber)}">
+                  GST Invoice (PDF)
+                </button>
+              </div>
             </div>
-            ${order.deliveryAddress ? `<div class="order-addr-strip">Delivered to: ${esc(order.deliveryAddress)}</div>` : ''}
+            ${buildOrderDeliveryStepper(ordStatus)}
+            ${order.deliveryAddress ? `<div class="order-addr-strip">Delivering to: ${esc(order.deliveryAddress)}${order.trackingNumber ? ` · AWB: <span class="mono">${esc(order.trackingNumber)}</span>` : ''}</div>` : ''}
             <div>
               ${order.orderItems
                 .map((item) => {
@@ -2703,8 +3039,8 @@
                 .join('')}
             </div>
           </article>
-        `
-            )
+        `;
+            })
             .join('');
 
     const rmasHtml =
@@ -2840,6 +3176,53 @@
 
     root.querySelectorAll('[data-open-rma]').forEach((btn) => {
       btn.addEventListener('click', () => openRmaModal(btn.dataset.orderId, btn.dataset.itemId));
+    });
+
+    root.querySelectorAll('[data-advance-order]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Updating...';
+        try {
+          const updated = await Api.advanceOrderDelivery(btn.dataset.advanceOrder, false);
+          showToast(`Order ${updated.orderNumber} -> ${humanStatus(updated.status)}`, 'success');
+          await loadCustomerPortal();
+        } catch {
+          btn.disabled = false;
+          btn.textContent = 'Advance Tracking';
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-deliver-now]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'Delivering...';
+        try {
+          const updated = await Api.advanceOrderDelivery(btn.dataset.deliverNow, true);
+          showToast(`Order ${updated.orderNumber} delivered! Returns are now unlocked.`, 'success');
+          await loadCustomerPortal();
+        } catch {
+          btn.disabled = false;
+          btn.textContent = 'Simulate Delivery';
+        }
+      });
+    });
+
+    root.querySelectorAll('[data-download-invoice]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Generating PDF...';
+        try {
+          const filename = await Api.downloadOrderInvoice(btn.dataset.downloadInvoice, btn.dataset.orderNum);
+          showToast(`Downloaded ${filename}`, 'success');
+        } catch {
+          // handled centrally
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      });
     });
 
     root.querySelectorAll('[data-mark-shipped]').forEach((btn) => {
@@ -3153,14 +3536,19 @@
 
   async function loadAdminPortal() {
     try {
-      const [analytics, queue, walletsData] = await Promise.all([
+      const [analytics, queue, walletsData, catalogData, notifRes] = await Promise.all([
         Api.getAdminAnalytics(),
-        Api.getAdminQueue(state.adminFilter === 'WALLETS' ? 'ALL' : state.adminFilter),
+        Api.getAdminQueue(state.adminFilter === 'WALLETS' || state.adminFilter === 'CATALOG' ? 'ALL' : state.adminFilter),
         Api.getAdminWallets().catch(() => null),
+        Api.getAdminCatalog().catch(() => []),
+        Api.getNotifications().catch(() => ({ unreadCount: 0, notifications: [] })),
       ]);
       state.adminAnalytics = analytics;
       state.adminQueue = Array.isArray(queue) ? queue : [];
       state.adminWallets = walletsData;
+      state.adminCatalog = Array.isArray(catalogData) ? catalogData : [];
+      state.notifications = Array.isArray(notifRes?.notifications) ? notifRes.notifications : [];
+      state.unreadNotifications = Number(notifRes?.unreadCount || 0);
       updateShellChrome();
       renderAdminPortal();
     } catch {
@@ -3178,6 +3566,13 @@
     state.adminSelectedIndex = -1;
     if (filterKey === 'WALLETS') {
       state.adminWallets = await Api.getAdminWallets().catch(() => state.adminWallets);
+      Charts.destroyCharts();
+      updateShellChrome();
+      renderAdminPortal();
+      return;
+    }
+    if (filterKey === 'CATALOG') {
+      state.adminCatalog = await Api.getAdminCatalog().catch(() => state.adminCatalog);
       Charts.destroyCharts();
       updateShellChrome();
       renderAdminPortal();
@@ -3261,10 +3656,204 @@
     `;
   }
 
+  function renderAdminCatalogView(root) {
+    const items = state.adminCatalog || [];
+    const totalSellable = items.reduce((s, p) => s + Number(p.sellableStock || 0), 0);
+    const lowStockCount = items.filter((p) => Number(p.sellableStock || 0) <= 5).length;
+
+    root.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Catalog &amp; Inventory Manager</h1>
+          <p class="section-caption" style="margin-top:4px;">Restock live SKUs, monitor low-stock alerts, or publish new products directly to the storefront.</p>
+        </div>
+        <div class="page-meta-inline">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-add-prod">+ Add New Product</button>
+        </div>
+      </div>
+
+      <section class="kpi-grid" style="margin-bottom:20px;">
+        <div class="kpi-card">
+          <span class="kpi-label">Active SKUs</span>
+          <span class="kpi-value tabular">${items.length}</span>
+          <span class="kpi-sub">Published in storefront</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Total Sellable Units</span>
+          <span class="kpi-value tabular tone-emerald">${totalSellable}</span>
+          <span class="kpi-sub">Ready for instant dispatch</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Low Stock Alerts (&le; 5)</span>
+          <span class="kpi-value tabular ${lowStockCount > 0 ? 'tone-amber' : ''}">${lowStockCount}</span>
+          <span class="kpi-sub">SKUs needing replenishment</span>
+        </div>
+      </section>
+
+      <section class="admin-add-prod-panel" id="admin-add-prod-panel" hidden>
+        <h2 class="section-heading" style="margin-bottom:12px;">Publish New Storefront Product</h2>
+        <form id="admin-add-prod-form" class="addr-form">
+          <div class="addr-form-row">
+            <label>SKU Code
+              <input type="text" id="np-sku" class="checkout-input" placeholder="SKU-SON-WH6" required />
+            </label>
+            <label>Product Name
+              <input type="text" id="np-name" class="checkout-input" placeholder="Sony WH-1000XM6 Wireless ANC Headphones" required />
+            </label>
+          </div>
+          <div class="addr-form-row">
+            <label>Brand
+              <input type="text" id="np-brand" class="checkout-input" placeholder="Sony" required />
+            </label>
+            <label>Category
+              <select id="np-cat" class="checkout-input">
+                <option value="Smartphones">Smartphones</option>
+                <option value="Laptops">Laptops</option>
+                <option value="Audio">Audio</option>
+                <option value="Appliances">Appliances</option>
+                <option value="Wearables">Wearables</option>
+                <option value="Cycles & Fitness">Cycles &amp; Fitness</option>
+                <option value="Fashion & Dresses">Fashion &amp; Dresses</option>
+              </select>
+            </label>
+          </div>
+          <div class="addr-form-row">
+            <label>Selling Price (INR)
+              <input type="number" id="np-price" class="checkout-input" min="1" placeholder="29990" required />
+            </label>
+            <label>MRP (INR)
+              <input type="number" id="np-mrp" class="checkout-input" min="1" placeholder="34990" required />
+            </label>
+          </div>
+          <div class="addr-form-row">
+            <label>Initial Stock
+              <input type="number" id="np-stock" class="checkout-input" min="0" value="15" required />
+            </label>
+            <label>Return Window (Days)
+              <input type="number" id="np-window" class="checkout-input" min="0" value="15" required />
+            </label>
+          </div>
+          <label>Short Description
+            <input type="text" id="np-desc" class="checkout-input" placeholder="Enterprise verified product with AI return protection..." />
+          </label>
+          <div style="display:flex;gap:10px;">
+            <button type="submit" class="btn btn-primary" id="np-submit-btn">Publish Product</button>
+            <button type="button" class="btn btn-secondary" id="np-cancel-btn">Cancel</button>
+          </div>
+        </form>
+      </section>
+
+      <div class="table-card">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Product</th>
+              <th>SKU &amp; Category</th>
+              <th class="num">Price</th>
+              <th class="num">Sellable</th>
+              <th class="num">Refurb</th>
+              <th>Quick Restock</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items
+              .map(
+                (p) => `
+              <tr>
+                <td>
+                  <div style="display:flex;align-items:center;gap:10px;">
+                    <div class="thumb-box" style="width:40px;height:40px;">
+                      ${renderResilientImg(p.referenceImageUrl, p.name, p.sku)}
+                    </div>
+                    <div>
+                      <strong>${esc(p.name)}</strong>
+                      <div class="section-caption">${esc(p.brand || '')}</div>
+                    </div>
+                  </div>
+                </td>
+                <td>
+                  <span class="mono sku-token">${esc(p.sku)}</span>
+                  <div class="section-caption">${esc(p.category)}</div>
+                </td>
+                <td class="num mono">${formatWholeMoney(p.price)}</td>
+                <td class="num">
+                  <span class="badge ${Number(p.sellableStock) <= 5 ? 'badge-warn' : 'badge-success'} mono">${p.sellableStock}</span>
+                </td>
+                <td class="num mono">${p.refurbStock || 0}</td>
+                <td>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-secondary btn-sm" data-stock-id="${esc(p.id)}" data-delta="10">+10</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-stock-id="${esc(p.id)}" data-delta="1">+1</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-stock-id="${esc(p.id)}" data-delta="-1">−1</button>
+                  </div>
+                </td>
+              </tr>
+            `
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const panel = document.getElementById('admin-add-prod-panel');
+    document.getElementById('btn-toggle-add-prod')?.addEventListener('click', () => {
+      panel.hidden = !panel.hidden;
+    });
+    document.getElementById('np-cancel-btn')?.addEventListener('click', () => {
+      panel.hidden = true;
+    });
+
+    document.getElementById('admin-add-prod-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('np-submit-btn');
+      btn.disabled = true;
+      btn.textContent = 'Publishing...';
+      try {
+        await Api.createAdminProduct({
+          sku: document.getElementById('np-sku').value.trim(),
+          name: document.getElementById('np-name').value.trim(),
+          brand: document.getElementById('np-brand').value.trim(),
+          category: document.getElementById('np-cat').value,
+          price: Number(document.getElementById('np-price').value),
+          mrp: Number(document.getElementById('np-mrp').value),
+          stock: Number(document.getElementById('np-stock').value),
+          returnWindowDays: Number(document.getElementById('np-window').value),
+          description: document.getElementById('np-desc').value.trim(),
+        });
+        showToast('New product published to storefront!', 'success');
+        state.adminCatalog = await Api.getAdminCatalog();
+        updateShellChrome();
+        renderAdminCatalogView(root);
+      } catch {
+        btn.disabled = false;
+        btn.textContent = 'Publish Product';
+      }
+    });
+
+    root.querySelectorAll('[data-stock-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const updated = await Api.adjustAdminProductStock(btn.dataset.stockId, Number(btn.dataset.delta), 0);
+          state.adminCatalog = state.adminCatalog.map((p) => (p.id === updated.id ? updated : p));
+          showToast(`${updated.sku} stock -> ${updated.sellableStock}`, 'success');
+          renderAdminCatalogView(root);
+        } catch {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
   function renderAdminPortal() {
     const root = document.getElementById('portal-root');
     if (state.adminFilter === 'WALLETS') {
       renderAdminWalletsView(root);
+      return;
+    }
+    if (state.adminFilter === 'CATALOG') {
+      renderAdminCatalogView(root);
       return;
     }
     const a = state.adminAnalytics || {
@@ -3885,8 +4474,13 @@
 
   async function loadWarehousePortal() {
     try {
-      const inbound = await Api.getWarehouseInboundList();
+      const [inbound, notifRes] = await Promise.all([
+        Api.getWarehouseInboundList(),
+        Api.getNotifications().catch(() => ({ unreadCount: 0, notifications: [] })),
+      ]);
       state.warehouseInbound = Array.isArray(inbound) ? inbound : [];
+      state.notifications = Array.isArray(notifRes?.notifications) ? notifRes.notifications : [];
+      state.unreadNotifications = Number(notifRes?.unreadCount || 0);
       updateShellChrome();
       renderWarehousePortal();
     } catch {

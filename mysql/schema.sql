@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `customer_id` VARCHAR(64) NOT NULL,
   `delivered_date` DATE NOT NULL,
   `total_amount` DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-  `status` ENUM('DELIVERED', 'PARTIALLY_RETURNED', 'RETURNED') NOT NULL DEFAULT 'DELIVERED',
+  `status` ENUM('PLACED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED', 'PARTIALLY_RETURNED', 'RETURNED') NOT NULL DEFAULT 'DELIVERED',
+  `tracking_number` VARCHAR(64) NULL,
   `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_orders_customer_id` (`customer_id`),
   CONSTRAINT `fk_orders_customer` FOREIGN KEY (`customer_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
@@ -148,4 +149,33 @@ CREATE TABLE IF NOT EXISTS `rma_audit_logs` (
   `timestamp` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   INDEX `idx_audit_rma_id` (`rma_id`),
   CONSTRAINT `fk_audit_rma` FOREIGN KEY (`rma_id`) REFERENCES `rma_requests`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `user_addresses` (
+  `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+  `user_id` VARCHAR(64) NOT NULL,
+  `label` VARCHAR(60) NOT NULL,
+  `recipient_name` VARCHAR(120) NOT NULL,
+  `phone` VARCHAR(30) NOT NULL,
+  `address_line` VARCHAR(300) NOT NULL,
+  `city` VARCHAR(80) NOT NULL,
+  `state_name` VARCHAR(80) NOT NULL,
+  `pincode` VARCHAR(16) NOT NULL,
+  `is_default` TINYINT(1) NOT NULL DEFAULT 0,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_user_addresses_user_id` (`user_id`),
+  CONSTRAINT `fk_user_addresses_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `user_notifications` (
+  `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+  `user_id` VARCHAR(64) NOT NULL,
+  `title` VARCHAR(160) NOT NULL,
+  `message` VARCHAR(400) NOT NULL,
+  `category` VARCHAR(40) NOT NULL DEFAULT 'INFO',
+  `target_tab` VARCHAR(40) NULL,
+  `is_read` TINYINT(1) NOT NULL DEFAULT 0,
+  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_user_notif_user_id` (`user_id`),
+  CONSTRAINT `fk_user_notif_user` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
