@@ -39,12 +39,15 @@ public class SystemAndAuthController {
   }
 
   @GetMapping("/api/health")
-  public Map<String, Object> health() {
-    return Map.of(
-        "status", "ok",
+  public ResponseEntity<Map<String, Object>> health() {
+    boolean dbUp = repo.isDatabaseHealthy();
+    HttpStatus status = dbUp ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE;
+    return ResponseEntity.status(status).body(Map.of(
+        "status", dbUp ? "ok" : "degraded",
+        "database", dbUp ? "up" : "down",
         "backend", "mysql-spring-boot",
         "aiEngine", aiService.getAiEngineStatus()
-    );
+    ));
   }
 
   @GetMapping("/api/notifications")
@@ -79,7 +82,7 @@ public class SystemAndAuthController {
         "backendMode", "mysql-spring-boot",
         "workspaceSwitchEnabled", allowWorkspaceSwitch,
         "aiEngine", aiService.getAiEngineStatus(),
-        "workspaces", repo.getWorkspacePersonas()
+        "workspaces", allowWorkspaceSwitch ? repo.getWorkspacePersonas() : List.of()
     );
   }
 
@@ -151,11 +154,20 @@ public class SystemAndAuthController {
       throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request",
           "Full name, valid email, and password (minimum 6 characters) are required.");
     }
+    String[] parts = email.split("@", 2);
+    String domain = parts.length > 1 ? parts[1].trim().toLowerCase(Locale.ROOT) : "";
+    if (domain.equals("support.intellireturn")
+        || domain.startsWith("support.intellireturn.")
+        || domain.equals("warehouse.intellireturn")
+        || domain.startsWith("warehouse.intellireturn.")) {
+      throw new ApiException(HttpStatus.FORBIDDEN, "Forbidden",
+          "Staff accounts cannot be self-registered. Contact an administrator.");
+    }
     if (repo.findUserByEmail(email) != null) {
       throw new ApiException(HttpStatus.CONFLICT, "Conflict", "An account with this email already exists.");
     }
 
-    UserRole role = resolveRoleFromEmail(email, UserRole.CUSTOMER);
+    UserRole role = UserRole.CUSTOMER;
     var hash = passwordHashService.hashPassword(password);
     UserRecord newUser = new UserRecord();
     newUser.id = "usr-" + UUID.randomUUID().toString().substring(0, 8);

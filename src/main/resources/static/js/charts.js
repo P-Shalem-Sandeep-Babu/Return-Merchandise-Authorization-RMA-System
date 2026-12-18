@@ -38,9 +38,9 @@
           datasets: [
             {
               data: [
-                Number(tb.AI_AUTO_APPROVED || 0),
-                Number(tb.PENDING_REVIEW || 0),
-                Number(tb.REJECTED || 0),
+                Number(tb.autoApproved ?? tb.AI_AUTO_APPROVED ?? 0),
+                Number(tb.pendingReview ?? tb.PENDING_REVIEW ?? 0),
+                Number(tb.rejected ?? tb.REJECTED ?? 0),
               ],
               backgroundColor: ['#111827', '#D97706', '#DC2626'],
               borderColor: '#FFFFFF',

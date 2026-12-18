@@ -3,6 +3,7 @@ package com.intellireturn.rma.repository;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.intellireturn.rma.domain.RmaEnums.*;
+import com.intellireturn.rma.domain.RmaExceptions.ApiException;
 import com.intellireturn.rma.domain.RmaExceptions.OptimisticLockException;
 import com.intellireturn.rma.domain.RmaModels.*;
 import com.intellireturn.rma.service.PasswordHashService;
@@ -16,6 +17,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,23 +36,36 @@ public class MySqlRmaRepository {
   private final RmaEngineService engine;
   private final PasswordHashService passwordHashService;
   private final Path uploadsDir;
+  private final boolean autoDdl;
 
   public MySqlRmaRepository(
       JdbcTemplate jdbc,
       ObjectMapper mapper,
       RmaEngineService engine,
       PasswordHashService passwordHashService,
-      @Value("${intellireturn.uploads-dir:./uploads}") String uploadsDir
+      @Value("${intellireturn.uploads-dir:./uploads}") String uploadsDir,
+      @Value("${intellireturn.auto-ddl:true}") boolean autoDdl
   ) {
     this.jdbc = jdbc;
     this.mapper = mapper;
     this.engine = engine;
     this.passwordHashService = passwordHashService;
     this.uploadsDir = Path.of(uploadsDir).toAbsolutePath().normalize();
+    this.autoDdl = autoDdl;
+  }
+
+  public boolean isDatabaseHealthy() {
+    try {
+      Integer res = jdbc.queryForObject("SELECT 1", Integer.class);
+      return res != null && res == 1;
+    } catch (Exception ex) {
+      return false;
+    }
   }
 
   @PostConstruct
   public void ensureSchemaCompatibility() {
+    if (!autoDdl) return;
     ensureColumn("users", "store_credit_balance",
         "ALTER TABLE `users` ADD COLUMN `store_credit_balance` DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER `fraud_risk_score`");
     ensureColumn("rma_requests", "fraud_signals",
@@ -427,7 +442,7 @@ public class MySqlRmaRepository {
 
   public List<ShopProduct> getShopProducts() {
     List<Map<String, Object>> rows = jdbc.queryForList(
-        "SELECT * FROM products ORDER BY (variants IS NOT NULL) DESC, price DESC"
+        "SELECT * FROM products ORDER BY (variants IS NOT NULL) DESC, price DESC LIMIT 200"
     );
     List<ShopProduct> list = new ArrayList<>();
     for (Map<String, Object> row : rows) {
@@ -464,8 +479,45 @@ public class MySqlRmaRepository {
 
   public record CheckoutItemRequest(String productId, String variantId, int quantity) {}
 
+  public double estimateOrderSubtotal(List<CheckoutItemRequest> items) {
+    if (items == null || items.isEmpty()) return 0.0;
+    double total = 0.0;
+    for (CheckoutItemRequest req : items) {
+      int qty = Math.max(1, req.quantity());
+      List<Map<String, Object>> rows = jdbc.queryForList("SELECT price, variants FROM products WHERE id = ? LIMIT 1", req.productId());
+      if (rows.isEmpty()) continue;
+      Map<String, Object> prod = rows.getFirst();
+      List<ProductVariant> variants = parseJson(prod.get("variants"), new TypeReference<>() {}, List.of());
+      ProductVariant chosen = null;
+      if (req.variantId() != null && !req.variantId().isBlank()) {
+        chosen = variants.stream().filter(v -> req.variantId().equals(v.id)).findFirst().orElse(null);
+      }
+      if (chosen == null && !variants.isEmpty()) chosen = variants.getFirst();
+      double unitPrice = chosen != null ? chosen.price : toDouble(prod.get("price"));
+      total += unitPrice * qty;
+    }
+    return RmaEngineService.round2(total);
+  }
+
   @Transactional
   public OrderRecord createCustomerOrder(String customerId, List<CheckoutItemRequest> items) {
+    return createCustomerOrderWithCheckout(
+        customerId, items, false, null, 0.0, "UPI / Instant Pay", null,
+        "Flat 208, Whitefield Main Rd, Bengaluru 560066"
+    );
+  }
+
+  @Transactional
+  public OrderRecord createCustomerOrderWithCheckout(
+      String customerId,
+      List<CheckoutItemRequest> items,
+      boolean applyStoreCredit,
+      String promoCode,
+      double rawPromoDiscount,
+      String rawPaymentMethod,
+      String rawEmiPlan,
+      String deliveryAddress
+  ) {
     if (items == null || items.isEmpty()) {
       throw new IllegalArgumentException("At least one product is required to place an order.");
     }
@@ -532,15 +584,41 @@ public class MySqlRmaRepository {
       orderItems.add(oi);
     }
 
+    totalAmount = RmaEngineService.round2(totalAmount);
+    double promoDiscount = (promoCode != null && !promoCode.isBlank())
+        ? RmaEngineService.round2(Math.min(totalAmount, Math.max(0.0, rawPromoDiscount)))
+        : 0.0;
+    double afterPromo = RmaEngineService.round2(Math.max(0.0, totalAmount - promoDiscount));
+
+    List<Double> walletRows = jdbc.query(
+        "SELECT store_credit_balance FROM users WHERE id = ? LIMIT 1 FOR UPDATE",
+        (rs, idx) -> rs.getDouble("store_credit_balance"),
+        customerId
+    );
+    double walletBalance = walletRows.isEmpty() ? 0.0 : RmaEngineService.round2(walletRows.getFirst());
+    double storeCreditApplied = 0.0;
+    double remainingStoreCredit = walletBalance;
+    if (applyStoreCredit && walletBalance > 0 && afterPromo > 0) {
+      storeCreditApplied = RmaEngineService.round2(Math.min(walletBalance, afterPromo));
+      remainingStoreCredit = RmaEngineService.round2(walletBalance - storeCreditApplied);
+      jdbc.update("UPDATE users SET store_credit_balance = ? WHERE id = ?", remainingStoreCredit, customerId);
+    }
+
+    double netPayable = RmaEngineService.round2(Math.max(0.0, afterPromo - storeCreditApplied));
+    String paymentMethod = (netPayable == 0.0 && storeCreditApplied > 0)
+        ? "IntelliReturn Wallet"
+        : rawPaymentMethod;
+    String emiPlan = (netPayable == 0.0 && storeCreditApplied > 0) ? null : rawEmiPlan;
+
     String todayIso = LocalDate.now().toString();
     String orderId = "ord-" + UUID.randomUUID().toString().substring(0, 6);
     String orderNumber = "ORD-2026-" + (1000 + new Random().nextInt(9000));
     String trackingNumber = "DLV-IND-" + (100000 + new Random().nextInt(900000));
-    totalAmount = RmaEngineService.round2(totalAmount);
 
     jdbc.update(
-        "INSERT INTO orders (id, order_number, customer_id, delivered_date, total_amount, status, tracking_number) VALUES (?, ?, ?, ?, ?, 'PLACED', ?)",
-        orderId, orderNumber, customerId, todayIso, totalAmount, trackingNumber
+        "INSERT INTO orders (id, order_number, customer_id, delivered_date, total_amount, status, tracking_number, payment_method, emi_plan, delivery_address, store_credit_applied, net_payable, promo_code, promo_discount) VALUES (?, ?, ?, ?, ?, 'PLACED', ?, ?, ?, ?, ?, ?, ?, ?)",
+        orderId, orderNumber, customerId, todayIso, totalAmount, trackingNumber,
+        paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable, promoCode, promoDiscount
     );
 
     for (OrderItemRecord item : orderItems) {
@@ -560,6 +638,14 @@ public class MySqlRmaRepository {
     ord.totalAmount = totalAmount;
     ord.status = "PLACED";
     ord.trackingNumber = trackingNumber;
+    ord.paymentMethod = paymentMethod;
+    ord.emiPlan = emiPlan;
+    ord.deliveryAddress = deliveryAddress;
+    ord.promoCode = promoCode;
+    ord.promoDiscount = promoDiscount;
+    ord.storeCreditApplied = storeCreditApplied;
+    ord.netPayable = netPayable;
+    ord.remainingStoreCredit = remainingStoreCredit;
     ord.orderItems = orderItems;
     return ord;
   }
@@ -581,15 +667,24 @@ public class MySqlRmaRepository {
       }
     }
     if (targetVar == null && !variants.isEmpty()) targetVar = variants.getFirst();
+    int available = targetVar != null ? targetVar.stock : toInt(prod.get("sellable_stock"));
+    if (available < qty) {
+      throw new IllegalStateException(
+          "Insufficient stock for replacement unit " + prod.get("name") + " (" + available + " available, " + qty + " requested)."
+      );
+    }
     if (targetVar != null) {
       targetVar.stock = Math.max(0, targetVar.stock - qty);
     }
     int nextSellable = Math.max(0, toInt(prod.get("sellable_stock")) - qty);
     int curVer = toInt(prod.get("version"));
-    jdbc.update(
+    int affected = jdbc.update(
         "UPDATE products SET sellable_stock = ?, variants = ?, version = ? WHERE id = ? AND version = ?",
         nextSellable, variants.isEmpty() ? null : writeJson(variants), curVer + 1, prod.get("id"), curVer
     );
+    if (affected == 0) {
+      throw new OptimisticLockException("ProductInventory", String.valueOf(prod.get("sku")));
+    }
     return "Outbound exchange unit dispatched (" + (exchangeVariant != null ? exchangeVariant : (targetVar != null ? targetVar.name : "Standard")) + ", sellable_stock -" + qty + ")";
   }
 
@@ -783,6 +878,57 @@ public class MySqlRmaRepository {
     return remaining;
   }
 
+  @Transactional
+  public RmaRecord submitCustomerRmaAtomic(RmaRecord r, String orderItemId, int quantity, int newCustomerRiskScore) {
+    List<Map<String, Object>> oiRows = jdbc.queryForList(
+        "SELECT order_id, quantity_purchased, quantity_returned FROM order_items WHERE id = ? LIMIT 1 FOR UPDATE",
+        orderItemId
+    );
+    if (oiRows.isEmpty()) {
+      throw new ApiException(HttpStatus.NOT_FOUND, "Not Found", "Order item not found.");
+    }
+    Map<String, Object> oi = oiRows.getFirst();
+    int purchased = toInt(oi.get("quantity_purchased"));
+    int returned = toInt(oi.get("quantity_returned"));
+    int remaining = Math.max(0, purchased - returned);
+    if (quantity > remaining) {
+      throw new ApiException(
+          HttpStatus.CONFLICT,
+          "Return Quantity Exceeded",
+          "Requested return quantity (" + quantity + ") exceeds remaining returnable quantity (" + remaining + ")."
+      );
+    }
+
+    jdbc.update(
+        "UPDATE order_items SET quantity_returned = quantity_returned + ? WHERE id = ?",
+        quantity, orderItemId
+    );
+
+    String orderId = String.valueOf(oi.get("order_id"));
+    List<Map<String, Object>> allItems = jdbc.queryForList(
+        "SELECT quantity_purchased, quantity_returned FROM order_items WHERE order_id = ?",
+        orderId
+    );
+    boolean allReturned = !allItems.isEmpty() && allItems.stream()
+        .allMatch(row -> toInt(row.get("quantity_returned")) >= toInt(row.get("quantity_purchased")));
+    boolean anyReturned = allItems.stream().anyMatch(row -> toInt(row.get("quantity_returned")) > 0);
+    if (allReturned) {
+      jdbc.update("UPDATE orders SET status = 'RETURNED' WHERE id = ?", orderId);
+    } else if (anyReturned) {
+      jdbc.update("UPDATE orders SET status = 'PARTIALLY_RETURNED' WHERE id = ?", orderId);
+    }
+
+    List<String> codes = jdbc.queryForList("SELECT rma_code FROM rma_requests FOR UPDATE", String.class);
+    String[] codeAlloc = engine.allocateNextRmaCode(codes);
+    r.id = codeAlloc[1];
+    r.rmaCode = codeAlloc[2];
+    r.trackingNumber = "TRK-DLV-" + codeAlloc[0] + "91";
+
+    createRma(r);
+    updateUserFraudRiskScore(r.customerId, newCustomerRiskScore);
+    return r;
+  }
+
   public void incrementOrderItemReturned(String orderItemId, int deltaQty) {
     jdbc.update(
         "UPDATE order_items SET quantity_returned = quantity_returned + ? WHERE id = ?",
@@ -879,6 +1025,7 @@ public class MySqlRmaRepository {
         FROM users u
         WHERE u.role = 'CUSTOMER'
         ORDER BY u.store_credit_balance DESC, u.full_name ASC
+        LIMIT 500
         """
     );
     List<CustomerWalletSummary> out = new ArrayList<>();
@@ -913,7 +1060,16 @@ public class MySqlRmaRepository {
         userId
     );
     double current = rows.isEmpty() ? 0.0 : rows.getFirst();
-    double next = RmaEngineService.round2(Math.max(0.0, current + delta));
+    double next = RmaEngineService.round2(current + delta);
+    if (delta < 0 && next < 0.0) {
+      throw new ApiException(
+          HttpStatus.CONFLICT,
+          "Insufficient Store Credit",
+          "Store Credit balance (₹" + RmaEngineService.formatInr(current) + ") is insufficient for deduction of ₹"
+              + RmaEngineService.formatInr(Math.abs(delta)) + "."
+      );
+    }
+    next = Math.max(0.0, next);
     jdbc.update("UPDATE users SET store_credit_balance = ? WHERE id = ?", next, userId);
     return next;
   }
@@ -928,7 +1084,7 @@ public class MySqlRmaRepository {
 
   public List<RmaRecord> getAllRmas() {
     List<Map<String, Object>> rows = jdbc.queryForList(
-        "SELECT * FROM rma_requests ORDER BY created_at DESC"
+        "SELECT * FROM rma_requests ORDER BY created_at DESC LIMIT 500"
     );
     return attachAuditLogs(rows);
   }
@@ -977,6 +1133,56 @@ public class MySqlRmaRepository {
     }
     r.version = 1;
     return r;
+  }
+
+  public record InspectionCommitResult(
+      RmaRecord rma,
+      InventoryDelta delta,
+      InventoryRecord updatedInventory,
+      String exchangeNote
+  ) {}
+
+  @Transactional
+  public RmaRecord decideRmaAtomic(RmaRecord rma, AuditLogEntry log, boolean clawbackStoreCredit) {
+    if (clawbackStoreCredit && rma.refundAmount > 0) {
+      adjustUserStoreCreditBalance(rma.customerId, -rma.refundAmount);
+      rma.storeCreditCredited = false;
+    }
+    return updateRmaAndAppendLogs(rma, List.of(log));
+  }
+
+  @Transactional
+  public InspectionCommitResult completeInspectionAtomic(
+      RmaRecord rma,
+      Disposition disposition,
+      List<AuditLogEntry> logs
+  ) {
+    InventoryRecord inv = getInventoryBySku(rma.sku, rma.productName);
+    InventoryDelta delta = engine.applyAtomicInventoryUpdate(inv, disposition, rma.quantity);
+    InventoryRecord updatedInv = updateInventoryBySku(rma.sku, inv);
+    if (rma.warehouseInspection != null) {
+      rma.warehouseInspection.inventoryDelta = delta;
+    }
+
+    String exchangeNote = null;
+    if (rma.resolutionType == ResolutionType.REPLACEMENT) {
+      exchangeNote = dispatchReplacementUnit(
+          rma.productId,
+          rma.exchangeVariant != null ? rma.exchangeVariant : rma.variantName,
+          rma.quantity
+      );
+      if (exchangeNote != null && logs.size() > 1) {
+        logs.get(1).remarks = logs.get(1).remarks + " " + exchangeNote + ".";
+      }
+    }
+
+    if (rma.resolutionType == ResolutionType.STORE_CREDIT && rma.refundAmount > 0 && !rma.storeCreditCredited) {
+      adjustUserStoreCreditBalance(rma.customerId, rma.refundAmount);
+      rma.storeCreditCredited = true;
+    }
+
+    RmaRecord saved = updateRmaAndAppendLogs(rma, logs);
+    return new InspectionCommitResult(saved, delta, updatedInv, exchangeNote);
   }
 
   @Transactional
@@ -1047,11 +1253,37 @@ public class MySqlRmaRepository {
   }
 
   public String saveProofImage(byte[] bytes, String mimeType) throws IOException {
+    if (bytes == null || bytes.length == 0) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Image File", "Uploaded image is empty.");
+    }
+    if (bytes.length > 8 * 1024 * 1024) {
+      throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Payload Too Large", "Uploaded image exceeds 8 MB limit.");
+    }
+    String ext = detectImageExtension(bytes);
+    if (ext == null) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Image File", "Only valid JPEG, PNG, or WEBP images are allowed.");
+    }
     Files.createDirectories(uploadsDir);
-    String ext = "image/png".equals(mimeType) ? "png" : "image/webp".equals(mimeType) ? "webp" : "jpg";
     String fileId = "proof-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     Files.write(uploadsDir.resolve(fileId + "." + ext), bytes);
     return "/api/uploads/" + fileId;
+  }
+
+  private static String detectImageExtension(byte[] b) {
+    if (b.length >= 3 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF) {
+      return "jpg";
+    }
+    if (b.length >= 8
+        && (b[0] & 0xFF) == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47
+        && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A) {
+      return "png";
+    }
+    if (b.length >= 12
+        && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+        && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+      return "webp";
+    }
+    return null;
   }
 
   public record UploadedProof(byte[] bytes, String mimeType) {}

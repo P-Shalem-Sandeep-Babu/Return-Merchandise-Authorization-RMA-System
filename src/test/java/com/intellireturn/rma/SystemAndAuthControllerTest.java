@@ -60,12 +60,19 @@ class SystemAndAuthControllerTest {
   void healthAndBootstrapReturnExpectedMetadata() throws Exception {
     when(aiService.getAiEngineStatus()).thenReturn(
         new AiEngineStatus(false, "gemini-2.5-flash", "deterministic", "IDLE", null, "Deterministic Offline"));
+    when(repo.isDatabaseHealthy()).thenReturn(true);
     when(repo.getWorkspacePersonas()).thenReturn(List.of());
 
     mockMvc.perform(get("/api/health"))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.status").value("ok"))
+        .andExpect(jsonPath("$.database").value("up"))
         .andExpect(jsonPath("$.backend").value("mysql-spring-boot"));
+
+    when(repo.isDatabaseHealthy()).thenReturn(false);
+    mockMvc.perform(get("/api/health"))
+        .andExpect(status().isServiceUnavailable())
+        .andExpect(jsonPath("$.status").value("degraded"));
 
     mockMvc.perform(get("/api/bootstrap"))
         .andExpect(status().isOk())
@@ -103,6 +110,24 @@ class SystemAndAuthControllerTest {
     String customerToken = jwtService.sign(customer);
     mockMvc.perform(get("/api/admin/analytics")
             .header("Authorization", "Bearer " + customerToken))
+        .andExpect(status().isForbidden());
+
+    // Customer token accessing warehouse endpoint -> 403
+    mockMvc.perform(get("/api/warehouse/rma")
+            .header("Authorization", "Bearer " + customerToken))
+        .andExpect(status().isForbidden());
+
+    // Unauthenticated request to uploaded evidence -> 401
+    mockMvc.perform(get("/api/uploads/proof-test"))
+        .andExpect(status().isUnauthorized());
+
+    // Self-registration with staff domain -> 403
+    mockMvc.perform(post("/api/auth/register")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(objectMapper.writeValueAsString(Map.of(
+                "fullName", "Attacker",
+                "email", "attacker@support.intellireturn",
+                "password", "Pass1234"))))
         .andExpect(status().isForbidden());
   }
 }

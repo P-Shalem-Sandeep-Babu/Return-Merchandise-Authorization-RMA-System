@@ -113,13 +113,16 @@ public class PdfSlipService {
       cb.showText("AI TRIAGE SUMMARY");
       cb.setFontAndSize(regular, 9);
       String summary = rma.aiReasoningSummary == null ? "" : rma.aiReasoningSummary;
-      cb.setTextMatrix(54, 520);
-      cb.showText(summary.substring(0, Math.min(92, summary.length())));
-      if (summary.length() > 92) {
-        cb.setTextMatrix(54, 506);
-        cb.showText(summary.substring(92, Math.min(184, summary.length())));
+      int pos = 0;
+      float summaryY = 520f;
+      for (int line = 0; line < 4 && pos < summary.length(); line++) {
+        int end = Math.min(pos + 92, summary.length());
+        cb.setTextMatrix(54, summaryY);
+        cb.showText(summary.substring(pos, end));
+        pos = end;
+        summaryY -= 14f;
       }
-      cb.setTextMatrix(54, 472);
+      cb.setTextMatrix(54, Math.min(472f, summaryY - 10f));
       cb.showText("Place this slip inside your parcel. Scan QR code at Whitefield Gate 4B Receiving Dock.");
       cb.endText();
 
@@ -211,39 +214,29 @@ public class PdfSlipService {
 
       // Table Header
       float tableTop = 636f;
-      cb.saveState();
-      cb.setColorFill(new Color(241, 245, 249));
-      cb.rectangle(40, tableTop - 4, 515, 22);
-      cb.fill();
-      cb.restoreState();
-
-      cb.beginText();
-      cb.setColorFill(new Color(15, 23, 41));
-      cb.setFontAndSize(bold, 8.5f);
-      cb.setTextMatrix(48, tableTop + 3);
-      cb.showText("ITEM & SKU");
-      cb.setTextMatrix(275, tableTop + 3);
-      cb.showText("QTY");
-      cb.setTextMatrix(312, tableTop + 3);
-      cb.showText("TAXABLE");
-      cb.setTextMatrix(376, tableTop + 3);
-      cb.showText("CGST 9%");
-      cb.setTextMatrix(436, tableTop + 3);
-      cb.showText("SGST 9%");
-      cb.setTextMatrix(498, tableTop + 3);
-      cb.showText("TOTAL");
-      cb.endText();
+      drawInvoiceTableHeader(cb, regular, bold, tableTop);
 
       float rowY = tableTop - 22f;
       double totalTaxable = 0.0;
       double totalGst = 0.0;
+      double promoDisc = order.promoDiscount != null ? Math.max(0.0, order.promoDiscount) : 0.0;
+      double grossOrderTotal = order.totalAmount > 0 ? order.totalAmount : 1.0;
+
       for (OrderItemRecord item : order.orderItems) {
+        if (rowY < 160f) {
+          document.newPage();
+          float nextTop = 780f;
+          drawInvoiceTableHeader(cb, regular, bold, nextTop);
+          rowY = nextTop - 22f;
+        }
         double lineGross = item.unitPrice * item.quantityPurchased;
-        double taxable = RmaEngineService.round2(lineGross / 1.18);
-        double gst = RmaEngineService.round2(lineGross - taxable);
+        double lineDiscount = promoDisc > 0 ? RmaEngineService.round2(promoDisc * (lineGross / grossOrderTotal)) : 0.0;
+        double lineNetGross = Math.max(0.0, RmaEngineService.round2(lineGross - lineDiscount));
+        double taxable = RmaEngineService.round2(lineNetGross / 1.18);
+        double gst = RmaEngineService.round2(lineNetGross - taxable);
         double halfGst = RmaEngineService.round2(gst / 2.0);
-        totalTaxable += taxable;
-        totalGst += gst;
+        totalTaxable = RmaEngineService.round2(totalTaxable + taxable);
+        totalGst = RmaEngineService.round2(totalGst + gst);
 
         String title = item.productName.length() > 36 ? item.productName.substring(0, 36) + "..." : item.productName;
         cb.beginText();
@@ -268,7 +261,7 @@ public class PdfSlipService {
         cb.showText("Rs." + RmaEngineService.formatInr(halfGst));
         cb.setFontAndSize(bold, 9);
         cb.setTextMatrix(494, rowY - 3);
-        cb.showText("Rs." + RmaEngineService.formatInr(lineGross));
+        cb.showText("Rs." + RmaEngineService.formatInr(lineNetGross));
         cb.endText();
 
         cb.saveState();
@@ -279,7 +272,11 @@ public class PdfSlipService {
         cb.restoreState();
 
         rowY -= 32f;
-        if (rowY < 160f) break;
+      }
+
+      if (rowY < 160f) {
+        document.newPage();
+        rowY = 740f;
       }
 
       // Totals Summary Box
@@ -298,7 +295,6 @@ public class PdfSlipService {
       cb.setTextMatrix(472, sumY);
       cb.showText("Rs." + RmaEngineService.formatInr(order.totalAmount));
 
-      double promoDisc = order.promoDiscount != null ? order.promoDiscount : 0.0;
       cb.setTextMatrix(322, sumY - 16);
       cb.showText("Promo Discount" + (order.promoCode != null ? " (" + order.promoCode + ")" : "") + ":");
       cb.setTextMatrix(472, sumY - 16);
@@ -333,5 +329,30 @@ public class PdfSlipService {
     } catch (Exception ex) {
       throw new IllegalStateException("Failed generating GST Tax Invoice PDF: " + ex.getMessage(), ex);
     }
+  }
+
+  private static void drawInvoiceTableHeader(PdfContentByte cb, BaseFont regular, BaseFont bold, float tableTop) {
+    cb.saveState();
+    cb.setColorFill(new Color(241, 245, 249));
+    cb.rectangle(40, tableTop - 4, 515, 22);
+    cb.fill();
+    cb.restoreState();
+
+    cb.beginText();
+    cb.setColorFill(new Color(15, 23, 41));
+    cb.setFontAndSize(bold, 8.5f);
+    cb.setTextMatrix(48, tableTop + 3);
+    cb.showText("ITEM & SKU");
+    cb.setTextMatrix(275, tableTop + 3);
+    cb.showText("QTY");
+    cb.setTextMatrix(312, tableTop + 3);
+    cb.showText("TAXABLE");
+    cb.setTextMatrix(376, tableTop + 3);
+    cb.showText("CGST 9%");
+    cb.setTextMatrix(436, tableTop + 3);
+    cb.showText("SGST 9%");
+    cb.setTextMatrix(498, tableTop + 3);
+    cb.showText("TOTAL");
+    cb.endText();
   }
 }

@@ -30,8 +30,8 @@
     heroSlide: 0,
     selectedVariants: {},
     cart: {},
-    wishlist: (() => { try { return JSON.parse(localStorage.getItem('ir_wishlist') || '[]'); } catch { return []; } })(),
-    recentlyViewed: (() => { try { return JSON.parse(localStorage.getItem('ir_recent') || '[]'); } catch { return []; } })(),
+    wishlist: [],
+    recentlyViewed: [],
     walletBalance: 0,
     walletTransactions: [],
     applyStoreCredit: true,
@@ -75,6 +75,32 @@
   // Escaping, Formatters & Resilient Image Fallback
   // ============================================================================
 
+  function getScopedPrefKey(base) {
+    const uid = state.user?.id ? String(state.user.id) : 'guest';
+    return `${base}_${uid}`;
+  }
+
+  function loadUserScopedPreferences() {
+    try {
+      state.wishlist = JSON.parse(localStorage.getItem(getScopedPrefKey('ir_wishlist')) || '[]');
+    } catch {
+      state.wishlist = [];
+    }
+    try {
+      state.recentlyViewed = JSON.parse(localStorage.getItem(getScopedPrefKey('ir_recent')) || '[]');
+    } catch {
+      state.recentlyViewed = [];
+    }
+  }
+
+  function saveUserScopedPreference(base, value) {
+    try {
+      localStorage.setItem(getScopedPrefKey(base), JSON.stringify(value));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
   function esc(value) {
     return String(value ?? '')
       .replace(/&/g, '&amp;')
@@ -104,9 +130,40 @@
     return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
   }
 
+  const authImageBlobCache = new Map();
+
+  function hydrateAuthImages(rootEl = document) {
+    const token = Api.getToken();
+    if (!token) return;
+    rootEl.querySelectorAll('img[data-auth-src]').forEach((img) => {
+      const authSrc = img.getAttribute('data-auth-src');
+      if (!authSrc || img.dataset.authLoaded === authSrc) return;
+      img.dataset.authLoaded = authSrc;
+      if (authImageBlobCache.has(authSrc)) {
+        img.src = authImageBlobCache.get(authSrc);
+        return;
+      }
+      window.fetch(authSrc, { headers: { Authorization: `Bearer ${token}` } })
+        .then((res) => (res.ok ? res.blob() : null))
+        .then((blob) => {
+          if (!blob) return;
+          const objUrl = window.URL.createObjectURL(blob);
+          authImageBlobCache.set(authSrc, objUrl);
+          img.src = objUrl;
+        })
+        .catch(() => {
+          // keep fallback SVG
+        });
+    });
+  }
+
   function renderResilientImg(url, alt, fallbackTitle) {
     const fallback = createFallbackSvgDataUri(fallbackTitle || alt);
-    const validSrc = safeImageUrl(url) || fallback;
+    const clean = safeImageUrl(url);
+    if (clean && clean.startsWith('/api/uploads/')) {
+      return `<img src="${esc(fallback)}" data-auth-src="${esc(clean)}" alt="${esc(alt)}" data-fallback="${esc(fallback)}" onerror="this.onerror=null;this.src=this.dataset.fallback;" />`;
+    }
+    const validSrc = clean || fallback;
     return `<img src="${esc(validSrc)}" alt="${esc(alt)}" referrerpolicy="no-referrer" data-fallback="${esc(fallback)}" onerror="this.onerror=null;this.src=this.dataset.fallback;" />`;
   }
 
@@ -498,16 +555,25 @@
             <span class="store-brand-text">IntelliReturn<span class="store-brand-tld">.in</span></span>
           </a>
 
-          <button type="button" class="store-deliver" id="store-deliver-btn" title="Manage delivery address">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
-            <div>
-              <span class="store-deliver-top">Deliver to</span>
-              <strong class="store-deliver-loc">${esc((() => {
-                const def = (state.customerAddresses || []).find((a) => a.isDefault) || (state.customerAddresses || [])[0];
-                return def ? `${def.city} ${def.pincode}` : state.guestDeliverLoc;
-              })())}</strong>
+          <div class="store-deliver-wrap" style="position:relative;">
+            <button type="button" class="store-deliver" id="store-deliver-btn" title="Manage delivery address">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+              <div>
+                <span class="store-deliver-top">Deliver to</span>
+                <strong class="store-deliver-loc">${esc((() => {
+                  const def = (state.customerAddresses || []).find((a) => a.isDefault) || (state.customerAddresses || [])[0];
+                  return def ? `${def.city} ${def.pincode}` : state.guestDeliverLoc;
+                })())}</strong>
+              </div>
+            </button>
+            <div class="store-deliver-popover" id="store-deliver-popover" hidden>
+              <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:#111827;">Update delivery pincode</div>
+              <form id="store-deliver-form" style="display:flex;gap:6px;">
+                <input type="text" id="store-deliver-input" class="checkout-input" maxlength="6" placeholder="e.g. 560066" value="${esc(state.guestDeliverLoc)}" style="width:120px;padding:6px 8px;font-size:12.5px;" />
+                <button type="submit" class="btn btn-primary btn-sm">Apply</button>
+              </form>
             </div>
-          </button>
+          </div>
 
           <div class="store-search-box" id="store-search-wrap">
             <select id="store-nav-cat-select" class="store-search-select" aria-label="Search category">
@@ -601,20 +667,31 @@
       </div>
     `;
 
-    document.getElementById('store-deliver-btn')?.addEventListener('click', () => {
+    document.getElementById('store-deliver-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
       if (isCustomer) {
         state.customerTab = 'addresses';
         updateShellChrome();
         renderCustomerPortal();
       } else {
-        const nextPin = window.prompt('Enter your 6-digit delivery pincode (or City + Pincode):', state.guestDeliverLoc);
-        if (nextPin && nextPin.trim()) {
-          state.guestDeliverLoc = nextPin.trim();
-          try { localStorage.setItem('ir_deliver_loc', state.guestDeliverLoc); } catch {}
-          renderStoreNavbar();
-          showToast(`Delivery location updated to ${state.guestDeliverLoc}`, 'success');
+        const pop = document.getElementById('store-deliver-popover');
+        if (pop) {
+          pop.hidden = !pop.hidden;
+          if (!pop.hidden) {
+            document.getElementById('store-deliver-input')?.focus();
+          }
         }
       }
+    });
+
+    document.getElementById('store-deliver-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const raw = String(document.getElementById('store-deliver-input')?.value || '').trim();
+      if (!raw) return;
+      state.guestDeliverLoc = raw;
+      try { localStorage.setItem('ir_deliver_loc', state.guestDeliverLoc); } catch {}
+      renderStoreNavbar();
+      showToast(`Delivery location updated to ${state.guestDeliverLoc}`, 'success');
     });
 
     document.getElementById('store-brand-home')?.addEventListener('click', (e) => {
@@ -638,8 +715,17 @@
     const navCatSelect = document.getElementById('store-nav-cat-select');
     const suggestBox = document.getElementById('store-search-suggest');
 
+    let suggestActiveIdx = -1;
+
+    const updateSuggestHighlight = () => {
+      if (!suggestBox) return;
+      const items = suggestBox.querySelectorAll('[data-suggest-pdp]');
+      items.forEach((el, idx) => el.classList.toggle('active', idx === suggestActiveIdx));
+    };
+
     const renderSearchSuggestions = (rawQ) => {
       if (!suggestBox) return;
+      suggestActiveIdx = -1;
       const q = String(rawQ || '').trim().toLowerCase();
       if (!q) {
         suggestBox.hidden = true;
@@ -668,7 +754,7 @@
       suggestBox.innerHTML = matches
         .map(
           (p) => `
-          <button type="button" class="suggest-item" data-suggest-pdp="${esc(p.id)}">
+          <button type="button" class="suggest-item" data-suggest-pdp="${esc(p.id)}" role="option">
             <span class="suggest-thumb">${renderResilientImg(p.referenceImageUrl, p.name, p.sku)}</span>
             <span class="suggest-meta">
               <strong>${esc(p.name)}</strong>
@@ -713,6 +799,28 @@
         renderSearchSuggestions(val);
       }
     });
+    navSearch?.addEventListener('keydown', (e) => {
+      if (!suggestBox || suggestBox.hidden) return;
+      const items = suggestBox.querySelectorAll('[data-suggest-pdp]');
+      if (items.length === 0) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        suggestActiveIdx = (suggestActiveIdx + 1) % items.length;
+        updateSuggestHighlight();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        suggestActiveIdx = (suggestActiveIdx - 1 + items.length) % items.length;
+        updateSuggestHighlight();
+      } else if (e.key === 'Enter' && suggestActiveIdx >= 0 && items[suggestActiveIdx]) {
+        e.preventDefault();
+        const pid = items[suggestActiveIdx].dataset.suggestPdp;
+        suggestBox.hidden = true;
+        openProductDetail(pid);
+      } else if (e.key === 'Escape') {
+        suggestBox.hidden = true;
+        suggestActiveIdx = -1;
+      }
+    });
     navSearch?.addEventListener('focus', () => {
       if (navSearch.value.trim()) renderSearchSuggestions(navSearch.value);
     });
@@ -731,6 +839,7 @@
       Api.clearSession();
       state.user = null;
       state.cart = {};
+      loadUserScopedPreferences();
       showToast('Signed out.', 'info');
       routeActivePortal();
     });
@@ -1203,7 +1312,7 @@
     let paymentMethod = 'EMI';
     let selectedBank = 'HDFC Bank';
     let selectedTenure = 6;
-    let upiId = 'rahul.sharma@okhdfcbank';
+    let upiId = '';
     let applyWallet = Boolean(state.applyStoreCredit && Number(state.walletBalance || 0) > 0);
     let promoInput = '';
     let appliedPromo = null; // { code, discount, label }
@@ -1458,6 +1567,7 @@
       });
       document.getElementById('ck-emi-bank')?.addEventListener('change', (e) => {
         selectedBank = e.target.value;
+        renderCheckout();
       });
       body.querySelectorAll('[data-emi-months]').forEach((b) => {
         b.addEventListener('click', () => {
@@ -1552,19 +1662,23 @@
     backdrop.hidden = false;
   }
 
-  async function checkoutCartItems(items) {
+  async function checkoutCartItems(items, applyStoreCreditOverride) {
+    if (typeof applyStoreCreditOverride === 'boolean') {
+      state.applyStoreCredit = applyStoreCreditOverride;
+    }
     if (!state.user) {
       state.pendingOrderItems = items;
       showToast('Sign in with your @gmail.com account to complete your purchase.', 'info');
       openAuthModal();
       renderShopHome(document.getElementById('portal-root'));
-      return;
+      return false;
     }
     if (state.user.role !== 'CUSTOMER') {
       showToast('Switch to a @gmail.com Customer account to place orders.', 'warning');
-      return;
+      return false;
     }
     openCheckoutModal(items);
+    return true;
   }
 
   function getActiveVariant(product) {
@@ -1574,13 +1688,16 @@
     return variants.find((v) => v.id === chosenId) || variants[0];
   }
 
+  let pdpRequestSeq = 0;
+
   function openProductDetail(productId) {
     const products = state.shopProducts || [];
     const prod = products.find((p) => p.id === productId);
     if (!prod) return;
 
+    const myReqSeq = ++pdpRequestSeq;
     state.recentlyViewed = [productId, ...(state.recentlyViewed || []).filter((id) => id !== productId)].slice(0, 4);
-    try { localStorage.setItem('ir_recent', JSON.stringify(state.recentlyViewed)); } catch {}
+    saveUserScopedPreference('ir_recent', state.recentlyViewed);
 
     const backdrop = document.getElementById('product-detail-backdrop');
     const titleEl = document.getElementById('pdp-title');
@@ -1592,21 +1709,25 @@
     let activeImgIdx = 0;
     let pdpPincode = '560066';
     let pdpPinStatus = 'Delivery by Tomorrow, 10 PM · FREE Express · Cash on Delivery available';
-    let reviewState = { loading: true, averageRating: 0, totalReviews: 0, reviews: [] };
+    let reviewState = { loading: true, error: false, averageRating: 0, totalReviews: 0, reviews: [] };
 
     Api.getProductReviews(prod.id)
       .then((res) => {
+        if (myReqSeq !== pdpRequestSeq || backdrop.hidden) return;
         reviewState = {
           loading: false,
+          error: false,
           averageRating: Number(res?.averageRating || 0),
           totalReviews: Number(res?.totalReviews || 0),
           reviews: Array.isArray(res?.reviews) ? res.reviews : [],
         };
-        if (!backdrop.hidden) renderPdp();
+        renderPdp();
       })
       .catch(() => {
+        if (myReqSeq !== pdpRequestSeq || backdrop.hidden) return;
         reviewState.loading = false;
-        if (!backdrop.hidden) renderPdp();
+        reviewState.error = true;
+        renderPdp();
       });
 
     function renderPdp() {
@@ -1721,8 +1842,8 @@
           ${variantsHtml}
           ${specsHtml}
           <div class="pdp-buy-row">
-            <select id="pdp-qty" class="pdp-qty-select" aria-label="Quantity">
-              ${[1, 2, 3].map((n) => `<option value="${n}">Qty: ${n}</option>`).join('')}
+            <select id="pdp-qty" class="pdp-qty-select" aria-label="Quantity" ${outOfStock ? 'disabled' : ''}>
+              ${(outOfStock ? [0] : Array.from({ length: Math.min(3, Math.max(1, stock)) }, (_, i) => i + 1)).map((n) => `<option value="${n}">${n === 0 ? 'Out of stock' : `Qty: ${n}`}</option>`).join('')}
             </select>
             <button type="button" class="btn btn-secondary" id="pdp-add-bag" ${outOfStock ? 'disabled' : ''}>Add to Bag</button>
             <button type="button" class="btn btn-primary" id="pdp-buy-now" ${outOfStock ? 'disabled' : ''}>Buy Now</button>
@@ -1737,8 +1858,10 @@
             ${
               reviewState.loading
                 ? `<div class="section-caption">Loading reviews...</div>`
-                : reviewState.reviews.length === 0
-                  ? `<div class="section-caption">No reviews yet. Be the first verified buyer to review this item!</div>`
+                : reviewState.error
+                  ? `<div class="section-caption">Unable to load reviews right now.</div>`
+                  : reviewState.reviews.length === 0
+                    ? `<div class="section-caption">No reviews yet. Be the first verified buyer to review this item!</div>`
                   : `<div class="pdp-reviews-list">
                       ${reviewState.reviews
                         .slice(0, 4)
@@ -1829,6 +1952,9 @@
           return;
         }
         pdpPincode = raw;
+        state.guestDeliverLoc = raw;
+        try { localStorage.setItem('ir_deliver_loc', raw); } catch {}
+        renderStoreNavbar();
         const metro = raw.startsWith('56') || raw.startsWith('40') || raw.startsWith('11') || raw.startsWith('60') || raw.startsWith('50');
         pdpPinStatus = metro
           ? `Delivery by Tomorrow, 10 PM to ${raw} · FREE Express · Cash on Delivery available`
@@ -1838,10 +1964,16 @@
 
       document.getElementById('pdp-review-form')?.addEventListener('submit', async (ev) => {
         ev.preventDefault();
+        const form = ev.currentTarget;
+        const submitBtn = form.querySelector('button[type="submit"]');
         const rating = Number(document.getElementById('pdp-rev-rating')?.value || 5);
         const title = String(document.getElementById('pdp-rev-title')?.value || '').trim();
         const comment = String(document.getElementById('pdp-rev-comment')?.value || '').trim();
         if (!title || !comment) return;
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'Posting...';
+        }
         try {
           const created = await Api.postProductReview(prod.id, { rating, title, comment });
           reviewState.reviews = [created, ...(reviewState.reviews || [])];
@@ -1853,6 +1985,11 @@
           renderPdp();
         } catch {
           // handled by api.js
+        } finally {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Post';
+          }
         }
       });
     }
@@ -2056,7 +2193,7 @@
         e.stopPropagation();
         const pid = btn.dataset.toggleWish;
         state.wishlist = (state.wishlist || []).filter((id) => id !== pid);
-        try { localStorage.setItem('ir_wishlist', JSON.stringify(state.wishlist)); } catch {}
+        saveUserScopedPreference('ir_wishlist', state.wishlist);
         showToast('Removed from Wishlist.', 'info');
         renderStoreNavbar();
         renderWishlistView(root);
@@ -2115,12 +2252,25 @@
       return true;
     });
 
+    const getEffectivePrice = (p) => {
+      const av = getActiveVariant(p);
+      return av ? Number(av.price) : Number(p.price);
+    };
+    const getEffectiveMrp = (p) => {
+      const av = getActiveVariant(p);
+      return av && av.mrp ? Number(av.mrp) : (p.mrp ? Number(p.mrp) : getEffectivePrice(p));
+    };
+
     if (state.shopSort === 'price_asc') {
-      filtered = [...filtered].sort((a, b) => a.price - b.price);
+      filtered = [...filtered].sort((a, b) => getEffectivePrice(a) - getEffectivePrice(b));
     } else if (state.shopSort === 'price_desc') {
-      filtered = [...filtered].sort((a, b) => b.price - a.price);
+      filtered = [...filtered].sort((a, b) => getEffectivePrice(b) - getEffectivePrice(a));
     } else if (state.shopSort === 'discount') {
-      const disc = (p) => (p.mrp && p.mrp > p.price ? (p.mrp - p.price) / p.mrp : 0);
+      const disc = (p) => {
+        const ep = getEffectivePrice(p);
+        const em = getEffectiveMrp(p);
+        return em > ep ? (em - ep) / em : 0;
+      };
       filtered = [...filtered].sort((a, b) => disc(b) - disc(a));
     }
 
@@ -2587,7 +2737,7 @@
           showToast('Saved to Wishlist!', 'success');
         }
         state.wishlist = Array.from(cur);
-        try { localStorage.setItem('ir_wishlist', JSON.stringify(state.wishlist)); } catch {}
+        saveUserScopedPreference('ir_wishlist', state.wishlist);
         renderStoreNavbar();
         renderShopHome(root);
       });
@@ -2680,6 +2830,7 @@
 
     document.getElementById('btn-checkout-bag')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
+      const prevText = btn.textContent;
       btn.disabled = true;
       btn.textContent = 'Placing Order...';
       const items = cartEntries.map((e) => ({
@@ -2687,7 +2838,12 @@
         variantId: e.variant ? e.variant.id : undefined,
         quantity: e.qty,
       }));
-      await checkoutCartItems(items);
+      try {
+        await checkoutCartItems(items);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
     });
   }
 
@@ -3112,8 +3268,8 @@
                     : ''
                 }
                 ${
-                  rma.status === 'APPROVED' || rma.status === 'AI_AUTO_APPROVED' || rma.status === 'IN_TRANSIT'
-                    ? `<button type="button" class="btn btn-secondary btn-sm" data-carrier-webhook="${esc(rma.id)}" data-rma-code="${esc(rma.rmaCode)}">${rma.status === 'IN_TRANSIT' ? 'Simulate Dock Delivery' : 'Simulate Carrier Pickup'}</button>`
+                  rma.status === 'APPROVED' || rma.status === 'AI_AUTO_APPROVED'
+                    ? `<button type="button" class="btn btn-secondary btn-sm" data-carrier-webhook="${esc(rma.id)}" data-rma-code="${esc(rma.rmaCode)}">Simulate Carrier Pickup</button>`
                     : ''
                 }
                 <button
@@ -3356,13 +3512,35 @@
           hasPhoto: Boolean(state.selectedPhotoFile),
         });
 
-        const fastTrackTag = sim.fastTrackEligible
-          ? '<span style="color:#047857;font-weight:600;">Instant AI Fast-Track Eligible</span>'
-          : `<span style="color:#B45309;font-weight:600;">${esc(sim.escalationReason || 'Routes to Support Review')}</span>`;
+        const fin = sim.financials || {};
+        const elig = sim.eligibility || {};
+        const gross = Number(fin.grossAmount || 0);
+        const finalPayout = Number(fin.refundAmount || 0);
+        const restockingFee = Number(fin.restockingFee || 0);
+        const bonusCredit = Number(fin.retentionBonus || 0);
+        const isFastTrack = Boolean(sim.eligible && sim.predictedPath === 'AI_AUTO_APPROVED');
+
+        let pathReason = elig.reason || '';
+        if (!sim.eligible) {
+          pathReason = elig.reason || 'Ineligible for return under policy.';
+        } else if (sim.velocityBlocked) {
+          pathReason = 'Account return velocity/risk requires Support Review (Policy §5.1).';
+        } else if (sim.highValueEscalation) {
+          pathReason = 'Gross value exceeds ₹35,000 cap — routes to Support Review (Policy §2.4).';
+        }
+
+        const fastTrackTag = !sim.eligible
+          ? `<span style="color:#DC2626;font-weight:600;">${esc(elig.badgeLabel || 'Ineligible')}</span>`
+          : isFastTrack
+            ? '<span style="color:#047857;font-weight:600;">Instant AI Fast-Track Eligible</span>'
+            : '<span style="color:#B45309;font-weight:600;">Routes to Support Review</span>';
+
+        const storeCreditPayout = Math.round(gross * 1.10 * 100) / 100;
+        const totalGainOverCash = Math.round((storeCreditPayout - finalPayout) * 100) / 100;
         const retentionNudge =
-          preferredResolution !== 'STORE_CREDIT' && sim.retentionOffer && sim.retentionOffer.totalGainOverCash > 0
+          sim.eligible && preferredResolution !== 'STORE_CREDIT' && totalGainOverCash > 0
             ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border-subtle);font-size:11.5px;color:#047857;">
-                 Tip: Switch to <strong>Instant Store Credit</strong> to receive <strong>${formatMoney(sim.retentionOffer.storeCreditPayout)}</strong> (+${formatMoney(sim.retentionOffer.totalGainOverCash)} bonus &amp; fee waiver).
+                 Tip: Switch to <strong>Instant Store Credit</strong> to receive <strong>${formatMoney(storeCreditPayout)}</strong> (+${formatMoney(totalGainOverCash)} bonus &amp; fee waiver).
                </div>`
             : '';
 
@@ -3372,15 +3550,15 @@
               <div class="policy-preview-left">
                 <span class="policy-preview-title">Live Policy &amp; Payout Simulator</span>
                 <span class="policy-preview-sub">${fastTrackTag}</span>
-                <span class="policy-preview-sub" style="margin-top:2px;">${esc((sim.matchedPolicies && sim.matchedPolicies[0]) || '')}</span>
+                <span class="policy-preview-sub" style="margin-top:2px;">${esc(pathReason)}</span>
               </div>
               <div class="policy-preview-right">
-                <div class="policy-preview-amt">${formatMoney(sim.finalPayout)}</div>
+                <div class="policy-preview-amt">${formatMoney(finalPayout)}</div>
                 <div class="policy-preview-sub mono">${
-                  sim.bonusCredit > 0
-                    ? `+${formatMoney(sim.bonusCredit)} bonus · ₹0 fee`
-                    : sim.restockingFee > 0
-                      ? `Fee ${formatMoney(sim.restockingFee)}`
+                  bonusCredit > 0
+                    ? `+${formatMoney(bonusCredit)} bonus · ₹0 fee`
+                    : restockingFee > 0
+                      ? `Fee ${formatMoney(restockingFee)}`
                       : '₹0.00 fee'
                 }</div>
               </div>
@@ -3920,7 +4098,7 @@
         <div class="kpi-cell">
           <div class="kpi-label">Circular ESG recovery</div>
           <div class="kpi-value is-emerald tabular">${Number(a.esg?.ewasteDivertedKg || 0).toFixed(2)} kg</div>
-          <div class="kpi-sub">${formatMoney(a.esg?.recoveryValue || 0)} recovered (${Number(a.esg?.circularRecoveryRate || 0).toFixed(0)}%)</div>
+          <div class="kpi-sub">${formatMoney(a.esg?.recoveryValue || 0)} recovered (${Number(a.esg?.recoveryRate ?? a.esg?.circularRecoveryRate ?? 0).toFixed(0)}%)</div>
         </div>
       </section>
 
@@ -4066,7 +4244,13 @@
       'Tracking Number',
       'Created At',
     ];
-    const csvCell = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const csvCell = (val) => {
+      let s = String(val ?? '');
+      if (/^[=+\-@\t\r]/.test(s)) {
+        s = "'" + s;
+      }
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const lines = [
       headers.map(csvCell).join(','),
       ...rows.map((r) =>
@@ -4863,6 +5047,17 @@
         try {
           const unboxingInput = document.getElementById('wh-unboxing-image');
           const unboxingFile = unboxingInput && unboxingInput.files && unboxingInput.files[0] ? unboxingInput.files[0] : null;
+          if (unboxingFile) {
+            const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+            if (!allowedTypes.includes(unboxingFile.type)) {
+              showToast('Unboxing photo must be JPEG, PNG, or WEBP.', 'warning');
+              return;
+            }
+            if (unboxingFile.size > 5 * 1024 * 1024) {
+              showToast('Unboxing photo must be 5 MB or smaller.', 'warning');
+              return;
+            }
+          }
           const suggestion = await Api.askWarehouseAiCopilot(rma.id, notes, unboxingFile);
           state.warehouseAiSuggestion = suggestion;
           state.warehouseUnboxingUrl = suggestion.unboxingImageUrl || null;
@@ -4940,39 +5135,46 @@
   // Auth Modal Controls
   // ============================================================================
 
-  const DEMO_PASSWORD = 'Demo@1234';
-  const FALLBACK_DEMO_ACCOUNTS = [
-    {
-      id: 'usr-rahul',
-      fullName: 'Rahul Sharma',
-      email: 'rahul.sharma@gmail.com',
-      role: 'CUSTOMER',
-      initials: 'RS',
-      roleLabel: 'Customer',
-      subtitle: 'Shop, Orders, Returns & Exchanges',
-    },
-    {
-      id: 'usr-priya',
-      fullName: 'Priya Nair',
-      email: 'priya.nair@support.intellireturn',
-      role: 'SUPPORT_AGENT',
-      initials: 'PN',
-      roleLabel: 'Support Agent',
-      subtitle: 'AI Triage Queue, Fraud Alerts & Analytics',
-    },
-    {
-      id: 'usr-vikram',
-      fullName: 'Vikram Deshmukh',
-      email: 'vikram.deshmukh@warehouse.intellireturn',
-      role: 'WAREHOUSE_OPS',
-      initials: 'VD',
-      roleLabel: 'Warehouse Ops',
-      subtitle: 'Gate 4B Dock Receiving & Atomic Inspection',
-    },
-  ];
+  function renderQuickLoginPanel() {
+    const host = document.getElementById('auth-quick-login');
+    if (!host) return;
+    if (!state.workspaceSwitchEnabled || !Array.isArray(state.workspaces) || state.workspaces.length === 0) {
+      host.innerHTML = '';
+      host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+    const accounts = state.workspaces;
+
+    host.innerHTML = `
+      <div class="demo-quick-head">
+        <span class="demo-quick-title">Sandbox Workspace Quick-Switch</span>
+      </div>
+      <div class="demo-quick-list">
+        ${accounts
+          .map(
+            (acc) => `
+          <button type="button" class="demo-account-btn" data-quick-user-id="${esc(acc.id)}" data-quick-email="${esc(acc.email)}">
+            <span class="demo-account-avatar role-${esc(String(acc.role || '').toLowerCase())}">${esc(acc.initials || 'IR')}</span>
+            <span class="demo-account-meta">
+              <span class="demo-account-top">
+                <strong>${esc(acc.fullName)}</strong>
+                <span class="demo-role-tag role-${esc(String(acc.role || '').toLowerCase())}">${esc(acc.roleLabel || acc.role)}</span>
+              </span>
+              <span class="demo-account-email mono">${esc(acc.email)}</span>
+              <span class="demo-account-sub">${esc(acc.subtitle || '')}</span>
+            </span>
+            <span class="demo-account-action">Switch &rarr;</span>
+          </button>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
 
   async function ensureBootstrapLoaded() {
-    if (Array.isArray(state.workspaces) && state.workspaces.length > 0 && state.aiEngine) return;
+    if (state.aiEngine) return;
     try {
       const boot = await Api.getBootstrap();
       if (boot) {
@@ -4983,42 +5185,6 @@
     } catch {
       // Fallback defaults will be used if offline
     }
-  }
-
-  function renderQuickLoginPanel() {
-    const host = document.getElementById('auth-quick-login');
-    if (!host) return;
-    const accounts =
-      Array.isArray(state.workspaces) && state.workspaces.length > 0
-        ? state.workspaces
-        : FALLBACK_DEMO_ACCOUNTS;
-
-    host.innerHTML = `
-      <div class="demo-quick-head">
-        <span class="demo-quick-title">Quick Demo Login (3 Portals)</span>
-        <span class="demo-pass-pill">Pass: <code class="mono">${esc(DEMO_PASSWORD)}</code></span>
-      </div>
-      <div class="demo-quick-list">
-        ${accounts
-          .map(
-            (acc) => `
-          <button type="button" class="demo-account-btn" data-quick-email="${esc(acc.email)}">
-            <span class="demo-account-avatar role-${esc(String(acc.role || '').toLowerCase())}">${esc(acc.initials || 'IR')}</span>
-            <span class="demo-account-meta">
-              <span class="demo-account-top">
-                <strong>${esc(acc.fullName)}</strong>
-                <span class="demo-role-tag role-${esc(String(acc.role || '').toLowerCase())}">${esc(acc.roleLabel || acc.role)}</span>
-              </span>
-              <span class="demo-account-email mono">${esc(acc.email)}</span>
-              <span class="demo-account-sub">${esc(acc.subtitle || '')}</span>
-            </span>
-            <span class="demo-account-action">Sign in &rarr;</span>
-          </button>
-        `
-          )
-          .join('')}
-      </div>
-    `;
   }
 
   function openAuthModal() {
@@ -5097,6 +5263,7 @@
     document.getElementById('btn-logout').addEventListener('click', () => {
       Api.clearSession();
       state.user = null;
+      loadUserScopedPreferences();
       closeInspectionDrawer();
       closeRmaModal();
       closeMobileSidebar();
@@ -5114,12 +5281,10 @@
     function updateDetectedRolePreview(emailVal) {
       if (!regDetectedRole) return;
       const domain = String(emailVal || '').trim().toLowerCase().split('@')[1] || '';
-      if (domain.startsWith('support.intellireturn')) {
-        regDetectedRole.innerHTML = 'Support Agent Portal (<code class="mono">@support.intellireturn</code>)';
-      } else if (domain.startsWith('warehouse.intellireturn')) {
-        regDetectedRole.innerHTML = 'Warehouse Operations Portal (<code class="mono">@warehouse.intellireturn</code>)';
+      if (domain.startsWith('support.intellireturn') || domain.startsWith('warehouse.intellireturn')) {
+        regDetectedRole.innerHTML = '<span style="color:#DC2626;">Staff domains cannot be self-registered.</span>';
       } else {
-        regDetectedRole.innerHTML = 'Customer Portal (<code class="mono">@gmail.com</code>)';
+        regDetectedRole.innerHTML = 'Customer Portal (<code class="mono">CUSTOMER</code>)';
       }
     }
     if (regEmailInput) {
@@ -5129,6 +5294,7 @@
     async function completeAuthSuccess(res, toastMsg) {
       Api.setSession(res.token, res.user);
       state.user = res.user;
+      loadUserScopedPreferences();
       closeAuthModal();
       showToast(toastMsg, 'success');
       if (res.user.role === 'CUSTOMER' && Array.isArray(state.pendingOrderItems) && state.pendingOrderItems.length > 0) {
@@ -5162,21 +5328,17 @@
     });
 
     document.getElementById('auth-quick-login')?.addEventListener('click', async (ev) => {
-      const card = ev.target.closest('[data-quick-email]');
-      if (!card) return;
-      const email = card.dataset.quickEmail;
-      if (!email) return;
-      const emailInput = document.getElementById('login-email');
-      const passInput = document.getElementById('login-password');
-      if (emailInput) emailInput.value = email;
-      if (passInput) passInput.value = DEMO_PASSWORD;
+      const card = ev.target.closest('[data-quick-user-id]');
+      if (!card || !state.workspaceSwitchEnabled) return;
+      const userId = card.dataset.quickUserId;
+      if (!userId) return;
 
       const allCards = document.querySelectorAll('#auth-quick-login .demo-account-btn');
       allCards.forEach((b) => { b.disabled = true; });
       card.classList.add('is-loading');
       try {
-        const res = await Api.login(email, DEMO_PASSWORD);
-        await completeAuthSuccess(res, `Signed in as ${res.user.fullName} (${res.user.role})`);
+        const res = await Api.switchWorkspace({ userId });
+        await completeAuthSuccess(res, `Switched to ${res.user.fullName} (${res.user.role})`);
       } catch {
         // handled by api.js
       } finally {
@@ -5325,7 +5487,57 @@
       }
     });
 
+    document.addEventListener('click', (e) => {
+      if (state.notifDropdownOpen && !e.target.closest?.('.notif-wrap')) {
+        state.notifDropdownOpen = false;
+        const dd = document.getElementById('notif-dropdown');
+        if (dd) dd.hidden = true;
+      }
+      const delivPop = document.getElementById('store-deliver-popover');
+      if (delivPop && !delivPop.hidden && !e.target.closest?.('.store-deliver-wrap')) {
+        delivPop.hidden = true;
+      }
+    });
+
+    const getActiveDialogContainer = () => {
+      const ids = [
+        'lightbox-backdrop',
+        'cmdk-backdrop',
+        'checkout-modal-backdrop',
+        'product-detail-backdrop',
+        'cart-drawer-backdrop',
+        'inspection-drawer-backdrop',
+        'rma-modal-backdrop',
+        'auth-modal-backdrop',
+      ];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (el && !el.hidden) return el;
+      }
+      return null;
+    };
+
     document.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        const activeModal = getActiveDialogContainer();
+        if (activeModal) {
+          const focusables = Array.from(
+            activeModal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+          ).filter((el) => el.offsetParent !== null);
+          if (focusables.length > 0) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && (document.activeElement === first || !activeModal.contains(document.activeElement))) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && (document.activeElement === last || !activeModal.contains(document.activeElement))) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+        }
+      }
+
       const isModK = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k';
       const activeTag = document.activeElement?.tagName;
       const typingInField = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
@@ -5357,6 +5569,23 @@
           closeCmdk();
           return;
         }
+        if (!document.getElementById('checkout-modal-backdrop')?.hidden) {
+          closeCheckoutModal();
+          return;
+        }
+        if (!document.getElementById('product-detail-backdrop')?.hidden) {
+          closeProductDetail();
+          return;
+        }
+        if (!document.getElementById('cart-drawer-backdrop')?.hidden) {
+          closeCartDrawer();
+          return;
+        }
+        if (state.notifDropdownOpen) {
+          state.notifDropdownOpen = false;
+          const dd = document.getElementById('notif-dropdown');
+          if (dd) dd.hidden = true;
+        }
         closeInspectionDrawer();
         closeRmaModal();
         closeAuthModal();
@@ -5368,6 +5597,9 @@
       const anyOverlayOpen =
         !document.getElementById('lightbox-backdrop').hidden ||
         !document.getElementById('cmdk-backdrop').hidden ||
+        !document.getElementById('checkout-modal-backdrop')?.hidden ||
+        !document.getElementById('product-detail-backdrop')?.hidden ||
+        !document.getElementById('cart-drawer-backdrop')?.hidden ||
         !document.getElementById('inspection-drawer-backdrop').hidden ||
         !document.getElementById('rma-modal-backdrop').hidden ||
         !document.getElementById('auth-modal-backdrop').hidden;
@@ -5409,7 +5641,16 @@
     const validSrc = safeImageUrl(src);
     if (!validSrc) return;
     state.lightboxZoomed = false;
-    document.getElementById('lightbox-img').src = validSrc;
+    const imgEl = document.getElementById('lightbox-img');
+    if (validSrc.startsWith('/api/uploads/')) {
+      imgEl.src = createFallbackSvgDataUri('Loading...');
+      imgEl.setAttribute('data-auth-src', validSrc);
+      imgEl.removeAttribute('data-auth-loaded');
+      hydrateAuthImages(document.getElementById('lightbox-backdrop'));
+    } else {
+      imgEl.removeAttribute('data-auth-src');
+      imgEl.src = validSrc;
+    }
     document.getElementById('lightbox-title').textContent = title || 'Evidence Inspection';
     document.getElementById('lightbox-sub').textContent = sub || '';
     document.getElementById('lightbox-stage').classList.remove('is-zoomed');
@@ -5584,11 +5825,17 @@
       onToast: showToast,
       onAuthError: () => {
         state.user = null;
+        loadUserScopedPreferences();
         routeActivePortal();
       },
     });
 
     bindStaticEvents();
+
+    if (typeof window.MutationObserver !== 'undefined') {
+      const obs = new window.MutationObserver(() => hydrateAuthImages(document));
+      obs.observe(document.body, { childList: true, subtree: true });
+    }
 
     const storedUser = Api.getStoredUser();
     const token = Api.getToken();
@@ -5598,6 +5845,7 @@
     } else {
       state.user = null;
     }
+    loadUserScopedPreferences();
 
     await ensureBootstrapLoaded();
     await routeActivePortal();

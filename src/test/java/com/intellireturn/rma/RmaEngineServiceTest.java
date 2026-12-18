@@ -106,4 +106,33 @@ class RmaEngineServiceTest {
     assertEquals("%PDF-", header);
     assertTrue(pdf.length > 800);
   }
+
+  @Test
+  void gstInvoiceHandlesDiscountsAndMultiPageItems() {
+    OrderRecord order = new OrderRecord();
+    order.orderNumber = "ORD-2026-7777";
+    order.deliveredDate = LocalDate.now().toString();
+    order.totalAmount = 20000.0;
+    order.promoCode = "INTELLI10";
+    order.promoDiscount = 2000.0;
+    order.storeCreditApplied = 500.0;
+    order.netPayable = 17500.0;
+    order.status = "DELIVERED";
+    for (int i = 1; i <= 18; i++) {
+      OrderItemRecord oi = new OrderItemRecord();
+      oi.productName = "Enterprise Item " + i;
+      oi.sku = "SKU-" + i;
+      oi.quantityPurchased = 1;
+      oi.unitPrice = 1111.11;
+      order.orderItems.add(oi);
+    }
+
+    UserRecord customer = new UserRecord();
+    customer.fullName = "Rahul Sharma";
+    customer.email = "rahul.sharma@gmail.com";
+
+    byte[] pdf = pdfService.generateGstTaxInvoicePdf(order, customer);
+    assertEquals("%PDF-", new String(pdf, 0, 5, StandardCharsets.US_ASCII));
+    assertTrue(pdf.length > 1500);
+  }
 }

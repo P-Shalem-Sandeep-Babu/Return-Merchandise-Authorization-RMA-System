@@ -180,15 +180,8 @@ public class AdminAndWarehouseController {
     log.timestamp = rma.updatedAt;
     rma.auditLogs.add(log);
 
-    if (decision == RmaStatus.APPROVED
-        && rma.resolutionType == ResolutionType.STORE_CREDIT
-        && rma.refundAmount > 0
-        && !rma.storeCreditCredited) {
-      repo.adjustUserStoreCreditBalance(rma.customerId, rma.refundAmount);
-      rma.storeCreditCredited = true;
-    }
-
-    repo.updateRmaAndAppendLogs(rma, List.of(log));
+    boolean clawbackCredit = decision == RmaStatus.REJECTED && rma.storeCreditCredited && rma.refundAmount > 0;
+    repo.decideRmaAtomic(rma, log, clawbackCredit);
     repo.createNotification(
         rma.customerId,
         decision == RmaStatus.APPROVED ? "RMA Approved · " + rma.rmaCode : "RMA Rejected · " + rma.rmaCode,
@@ -331,12 +324,9 @@ public class AdminAndWarehouseController {
       throw new ApiException(HttpStatus.BAD_REQUEST, "Bad Request", "Valid disposition is required.");
     }
 
-    engine.assertValidTransition(rma.status, RmaStatus.RESOLVED,
+    engine.assertValidTransition(rma.status, RmaStatus.INSPECTED,
         "Package must be checked in (RECEIVED) at Dock before completing inspection.");
-
-    InventoryRecord inv = repo.getInventoryBySku(rma.sku, rma.productName);
-    InventoryDelta delta = engine.applyAtomicInventoryUpdate(inv, disposition, rma.quantity);
-    InventoryRecord updatedInv = repo.updateInventoryBySku(rma.sku, inv);
+    engine.assertValidTransition(RmaStatus.INSPECTED, RmaStatus.RESOLVED, null);
 
     RmaStatus prev = rma.status;
     String nowIso = Instant.now().toString();
@@ -356,17 +346,7 @@ public class AdminAndWarehouseController {
     wi.vendorClaimSummary = vendorClaim.isBlank() ? null : vendorClaim;
     wi.unboxingImageUrl = unboxingUrl.isBlank() ? null : unboxingUrl;
     wi.inspectedAt = nowIso;
-    wi.inventoryDelta = delta;
     rma.warehouseInspection = wi;
-
-    String exchangeNote = null;
-    if (rma.resolutionType == ResolutionType.REPLACEMENT) {
-      exchangeNote = repo.dispatchReplacementUnit(
-          rma.productId,
-          rma.exchangeVariant != null ? rma.exchangeVariant : rma.variantName,
-          rma.quantity
-      );
-    }
 
     AuditLogEntry log1 = new AuditLogEntry();
     log1.id = "al-" + UUID.randomUUID().toString().substring(0, 8);
@@ -383,17 +363,14 @@ public class AdminAndWarehouseController {
     log2.toStatus = RmaStatus.RESOLVED;
     log2.actorType = ActorType.WAREHOUSE_OPS;
     log2.actorName = wh.fullName();
-    log2.remarks = "Disposition " + disposition + " committed atomically (" + delta.label + ")."
-        + (exchangeNote != null ? " " + exchangeNote + "." : "");
+    log2.remarks = "Disposition " + disposition + " committed atomically (qty " + rma.quantity + ").";
     log2.timestamp = nowIso;
     rma.auditLogs.addAll(List.of(log1, log2));
 
-    if (rma.resolutionType == ResolutionType.STORE_CREDIT && rma.refundAmount > 0 && !rma.storeCreditCredited) {
-      repo.adjustUserStoreCreditBalance(rma.customerId, rma.refundAmount);
-      rma.storeCreditCredited = true;
-    }
-
-    repo.updateRmaAndAppendLogs(rma, List.of(log1, log2));
+    var committed = repo.completeInspectionAtomic(rma, disposition, List.of(log1, log2));
+    rma = committed.rma();
+    InventoryDelta delta = committed.delta();
+    InventoryRecord updatedInv = committed.updatedInventory();
     repo.createNotification(
         rma.customerId,
         "Return Resolved · " + rma.rmaCode,

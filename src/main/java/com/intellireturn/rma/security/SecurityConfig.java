@@ -42,15 +42,16 @@ public class SecurityConfig {
         .authorizeHttpRequests(auth -> auth
             .requestMatchers(
                 "/", "/index.html", "/css/**", "/js/**", "/images/**", "/assets/**", "/src/assets/**",
-                "/api/health", "/api/bootstrap", "/api/auth/**", "/api/shop/**", "/api/uploads/**",
+                "/api/health", "/api/bootstrap", "/api/auth/**", "/api/shop/**",
                 "/api/docs", "/api/docs/**", "/api/openapi.json", "/swagger-ui/**", "/v3/api-docs/**"
             ).permitAll()
+            .requestMatchers("/api/uploads/**").authenticated()
             .requestMatchers("/api/customer/rma/*/slip").hasAnyRole("CUSTOMER", "SUPPORT_AGENT", "ADMIN", "WAREHOUSE_OPS")
             .requestMatchers("/api/customer/**").hasRole("CUSTOMER")
             .requestMatchers("/api/admin/**").hasAnyRole("SUPPORT_AGENT", "ADMIN")
             .requestMatchers("/api/warehouse/**").hasAnyRole("WAREHOUSE_OPS", "ADMIN")
             .requestMatchers("/api/notifications/**").authenticated()
-            .anyRequest().permitAll()
+            .anyRequest().authenticated()
         )
         .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
 

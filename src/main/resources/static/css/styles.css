@@ -2177,6 +2177,10 @@ body {
   color: var(--ink-muted);
 }
 
+.cmdk-input-row:focus-within {
+  box-shadow: inset 0 -2px 0 0 #2563EB;
+}
+
 .cmdk-input {
   flex: 1;
   border: none;
@@ -3670,6 +3674,23 @@ body {
   border-radius: 4px 0 0 4px;
   outline: none;
   cursor: pointer;
+}
+
+.suggest-item.active,
+.suggest-item:hover {
+  background: #F3F4F6;
+}
+
+.store-deliver-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  background: #FFFFFF;
+  border: 1px solid #E5E7EB;
+  border-radius: 8px;
+  padding: 10px 12px;
+  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
 }
 
 .store-search-input {

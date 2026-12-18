@@ -5,21 +5,21 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.intellireturn.rma.domain.RmaEnums.UserRole;
 import com.intellireturn.rma.domain.RmaModels.UserRecord;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.HexFormat;
 import java.util.Map;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 @Service
 public class JwtService {
+  private static final Logger log = LoggerFactory.getLogger(JwtService.class);
   private static final Base64.Encoder B64_ENC = Base64.getUrlEncoder().withoutPadding();
   private static final Base64.Decoder B64_DEC = Base64.getUrlDecoder();
 
@@ -33,26 +33,22 @@ public class JwtService {
       @Value("${intellireturn.jwt-secret:}") String configuredSecret
   ) {
     this.mapper = mapper;
-    this.secretBytes = resolveSecret(configuredSecret).getBytes(StandardCharsets.UTF_8);
+    this.secretBytes = resolveSecretBytes(configuredSecret);
   }
 
-  private static String resolveSecret(String raw) {
+  private static byte[] resolveSecretBytes(String raw) {
     String clean = raw == null ? "" : raw.trim().replaceAll("^\"|\"$", "");
-    if (!clean.isBlank()) return clean;
-    Path tmpFile = Path.of(System.getProperty("java.io.tmpdir"), "intellireturn-jwt.secret");
-    try {
-      if (Files.exists(tmpFile)) {
-        String persisted = Files.readString(tmpFile).trim();
-        if (persisted.length() >= 32) return persisted;
+    if (!clean.isBlank()) {
+      byte[] bytes = clean.getBytes(StandardCharsets.UTF_8);
+      if (bytes.length < 32) {
+        log.warn("Configured JWT_SECRET is shorter than 32 bytes; configure a 32+ byte secret for production.");
       }
-      byte[] rnd = new byte[48];
-      new SecureRandom().nextBytes(rnd);
-      String created = HexFormat.of().formatHex(rnd);
-      Files.writeString(tmpFile, created);
-      return created;
-    } catch (Exception ex) {
-      return "intellireturn-local-dev-jwt-secret-key-2026-fallback";
+      return bytes;
     }
+    log.warn("JWT_SECRET is not set; generating an ephemeral in-memory HMAC key for this process.");
+    byte[] rnd = new byte[48];
+    new SecureRandom().nextBytes(rnd);
+    return rnd;
   }
 
   public String sign(UserRecord user) {

@@ -190,40 +190,23 @@ public class ShopAndCustomerController {
         ? String.valueOf(body.get("deliveryAddress")).trim()
         : "Flat 208, Whitefield Main Rd, Bengaluru 560066";
 
-    OrderRecord created = repo.createCustomerOrder(customer.sub(), items);
-    PromoResult promo = rawPromo.isBlank() ? new PromoResult(false, "", 0.0, "") : evaluatePromoCode(rawPromo, created.totalAmount);
-    double promoDiscount = promo.valid() ? Math.min(created.totalAmount, promo.discount()) : 0.0;
-    double afterPromo = RmaEngineService.round2(Math.max(0.0, created.totalAmount - promoDiscount));
-
-    double walletBalance = repo.getUserStoreCreditBalance(customer.sub());
-    double storeCreditApplied = 0.0;
-    double remainingStoreCredit = walletBalance;
-    if (applyStoreCredit && walletBalance > 0 && afterPromo > 0) {
-      storeCreditApplied = RmaEngineService.round2(Math.min(walletBalance, afterPromo));
-      remainingStoreCredit = repo.adjustUserStoreCreditBalance(customer.sub(), -storeCreditApplied);
+    double estimatedSubtotal = repo.estimateOrderSubtotal(items);
+    PromoResult promo = rawPromo.isBlank() ? new PromoResult(false, "", 0.0, "") : evaluatePromoCode(rawPromo, estimatedSubtotal);
+    if (!rawPromo.isBlank() && !promo.valid()) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid Promo Code", promo.message());
     }
-
-    double netPayable = RmaEngineService.round2(Math.max(0.0, afterPromo - storeCreditApplied));
-    if (netPayable == 0.0 && storeCreditApplied > 0) {
-      paymentMethod = "IntelliReturn Wallet";
-      emiPlan = null;
-    }
+    double promoDiscount = promo.valid() ? promo.discount() : 0.0;
     String savedPromo = promo.valid() ? promo.code() : null;
-    repo.updateOrderCheckoutMeta(created.id, paymentMethod, emiPlan, deliveryAddress, storeCreditApplied, netPayable, savedPromo, promoDiscount);
 
-    created.paymentMethod = paymentMethod;
-    created.emiPlan = emiPlan;
-    created.deliveryAddress = deliveryAddress;
-    created.promoCode = savedPromo;
-    created.promoDiscount = promoDiscount;
-    created.storeCreditApplied = storeCreditApplied;
-    created.netPayable = netPayable;
-    created.remainingStoreCredit = remainingStoreCredit;
+    OrderRecord created = repo.createCustomerOrderWithCheckout(
+        customer.sub(), items, applyStoreCredit, savedPromo, promoDiscount,
+        paymentMethod, emiPlan, deliveryAddress
+    );
     enrichOrderEligibility(created);
     repo.createNotification(
         customer.sub(),
         "Order Confirmed · " + created.orderNumber,
-        "Order placed via " + paymentMethod + " (₹" + RmaEngineService.formatInr(netPayable) + "). Track delivery in My Orders.",
+        "Order placed via " + created.paymentMethod + " (₹" + RmaEngineService.formatInr(created.netPayable) + "). Track delivery in My Orders.",
         "SUCCESS",
         "orders"
     );
@@ -445,12 +428,9 @@ public class ShopAndCustomerController {
         && triage.fraudRiskScore() < 55;
 
     RmaStatus nextStatus = qualifiesAutoApprove ? RmaStatus.AI_AUTO_APPROVED : RmaStatus.PENDING_REVIEW;
-    String[] codeAlloc = repo.allocateNextRmaCode();
     String nowIso = Instant.now().toString();
 
     RmaRecord rma = new RmaRecord();
-    rma.id = codeAlloc[1];
-    rma.rmaCode = codeAlloc[2];
     rma.orderId = order.id;
     rma.orderNumber = order.orderNumber;
     rma.orderItemId = item.id;
@@ -472,7 +452,7 @@ public class ShopAndCustomerController {
     rma.referenceImageUrl = item.referenceImageUrl;
     rma.variantName = item.variantName;
     rma.exchangeVariant = financials.resolutionType() == ResolutionType.REPLACEMENT ? exchangeVariant : null;
-    rma.trackingNumber = "TRK-DLV-" + codeAlloc[0] + "91";
+    rma.trackingNumber = "TRK-DLV-PENDING";
     rma.aiRecommendedAction = triage.aiRecommendedAction();
     rma.aiReasoningSummary = triage.aiReasoningSummary();
     rma.visionDamageDetected = triage.visionDamageDetected();
@@ -506,17 +486,8 @@ public class ShopAndCustomerController {
     log2.timestamp = nowIso;
     rma.auditLogs = new ArrayList<>(List.of(log1, log2));
 
-    if (nextStatus == RmaStatus.AI_AUTO_APPROVED
-        && financials.resolutionType() == ResolutionType.STORE_CREDIT
-        && rma.refundAmount > 0
-        && !rma.storeCreditCredited) {
-      repo.adjustUserStoreCreditBalance(customer.sub(), rma.refundAmount);
-      rma.storeCreditCredited = true;
-    }
-
-    repo.incrementOrderItemReturned(item.id, quantity);
-    repo.createRma(rma);
-    repo.updateUserFraudRiskScore(customer.sub(), Math.round((stats[1] + triage.fraudRiskScore()) / 2.0f));
+    int newRiskScore = Math.round((stats[1] + triage.fraudRiskScore()) / 2.0f);
+    repo.submitCustomerRmaAtomic(rma, item.id, quantity, newRiskScore);
 
     if (nextStatus == RmaStatus.AI_AUTO_APPROVED) {
       repo.createNotification(
@@ -617,20 +588,21 @@ public class ShopAndCustomerController {
     }
 
     RmaStatus prev = rma.status;
-    RmaStatus target;
-    String remarks;
-    if (prev == RmaStatus.AI_AUTO_APPROVED || prev == RmaStatus.APPROVED) {
-      target = RmaStatus.IN_TRANSIT;
-      remarks = "Carrier webhook: Pickup scanned by Delhivery Express (AWB: " + rma.trackingNumber + ").";
-    } else if (prev == RmaStatus.IN_TRANSIT) {
-      target = RmaStatus.RECEIVED;
-      remarks = "Carrier webhook: Parcel delivered to Whitefield Gate 4B Receiving Dock (AWB: " + rma.trackingNumber + ").";
-    } else {
-      throw new com.intellireturn.rma.domain.RmaExceptions.InvalidStateTransitionException(
-          prev, RmaStatus.IN_TRANSIT,
-          "Carrier webhook simulation applies to APPROVED, AI_AUTO_APPROVED, or IN_TRANSIT RMAs (current: " + prev + ")."
+    if (prev == RmaStatus.IN_TRANSIT) {
+      throw new ApiException(
+          HttpStatus.FORBIDDEN,
+          "Warehouse Dock Scan Required",
+          "Only Warehouse Operations at Gate 4B Receiving Dock can mark an IN_TRANSIT parcel as RECEIVED."
       );
     }
+    if (prev != RmaStatus.AI_AUTO_APPROVED && prev != RmaStatus.APPROVED) {
+      throw new com.intellireturn.rma.domain.RmaExceptions.InvalidStateTransitionException(
+          prev, RmaStatus.IN_TRANSIT,
+          "Carrier pickup simulation applies to APPROVED or AI_AUTO_APPROVED RMAs (current: " + prev + ")."
+      );
+    }
+    RmaStatus target = RmaStatus.IN_TRANSIT;
+    String remarks = "Carrier webhook: Pickup scanned by Delhivery Express (AWB: " + rma.trackingNumber + ").";
 
     engine.assertValidTransition(prev, target, null);
     rma.status = target;

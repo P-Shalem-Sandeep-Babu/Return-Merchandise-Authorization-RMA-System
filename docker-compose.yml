@@ -1,11 +1,39 @@
 services:
+  mysql:
+    image: mysql:8.4
+    container_name: intellireturn-mysql
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-intellireturn_rma}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-change_me_in_prod}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
   intellireturn-api:
     build: .
     container_name: intellireturn-rma
+    depends_on:
+      mysql:
+        condition: service_healthy
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:3000"
     env_file:
       - .env
     environment:
-      - PORT=3000
+      PORT: 3000
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      INTELLIRETURN_UPLOADS_DIR: /app/uploads
+    volumes:
+      - uploads_data:/app/uploads
     restart: unless-stopped
+
+volumes:
+  mysql_data:
+  uploads_data:
